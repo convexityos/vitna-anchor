@@ -19,7 +19,9 @@
 #ifndef VITNA_EXACT_H
 #define VITNA_EXACT_H
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +33,13 @@ float vitna_exp_exact(float x);
 /** out[i] = (g[i] / (1 + vitna_exp_exact(-g[i]))) * u[i]: SiLU of the gate
     times the up projection, as the GPU's experts compute it. out may be g. */
 void vitna_silu_mul_exact(const float* g, const float* u, float* out, size_t n);
+
+/**
+ * Router softmax weights for the k selected experts order[0..k-1] over n
+ * router logits, using vitna_exp_exact and non-contracted IEEE float32 ops so
+ * CPU host routing and GPU on-device static-resident routing agree bit for bit.
+ */
+void vitna_route_softmax_exact(const float* logits, size_t n, const int32_t* order, size_t k, bool renormalize, float* weights);
 
 #ifdef __cplusplus
 }

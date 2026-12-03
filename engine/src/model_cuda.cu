@@ -276,6 +276,13 @@ typedef struct {
     int n_registered;
     bool pinned;          /* whether the copies come from page-locked memory */
 
+    /* Static-resident mode: every expert pre-uploaded into VRAM once on load,
+     * indexed directly by [layer][expert] with zero LRU bookkeeping or runtime copies. */
+    bool static_resident;
+    size_t static_bytes;
+    unsigned char** layer_base; /* [n_layers]: base device pointer for layer l's experts */
+    size_t* layer_stride;       /* [n_layers]: padded bytes per expert in layer l */
+
     uint64_t hits, in_flight, misses, prefetched, prefetch_used;
     uint64_t copies, bytes_copied;
     /* Gate A8's split (moe_experts_split): the experts run on the CPU and
@@ -359,11 +366,16 @@ struct vitna_cuda_model {
     bool moe;
     bool qk_norm;
     bool qk_head_norm;      /* QK-norm a head at a time (Qwen3), else across the heads (OLMoE) */
+    bool renormalize;       /* norm_topk_prob (Qwen3), for on-device static routing */
     int n_experts, n_used;
     float* k_raw;           /* QK-norm: a token's keys before it, n_kv_heads * head_dim */
     float* router_out;      /* [2][n_experts]: a layer's router logits, then the next layer's guess */
     float* host_router;     /* pinned, the same */
     float* moe_act;         /* [n_used][intermediate]: silu(gate) * up, expert by expert */
+    int32_t* d_sel_ids;     /* [EXPERTS_MAX]: on-device selected experts for static-resident step */
+    float* d_sel_w;         /* [EXPERTS_MAX]: on-device selected expert weights for static-resident step */
+    unsigned char* d_q8_vec; /* pre-quantized Q8_1 activation vector for --precision fast static decode */
+    unsigned char* d_q8_act; /* [n_used] pre-quantized Q8_1 expert activations for --precision fast static decode */
     expert_cache_t ec;
 
     /* Gate A8, vitna_cuda_cpu_experts: a step runs the experts the device
@@ -797,6 +809,188 @@ __device__ __forceinline__ float row_dot(const void* w, int r, int cols, const f
     return warp_sum(s);
 }
 
+/* --precision fast: single-token quantized row dot product factoring out per-group
+ * scales/mins across each 8-weight chunk and using hardware FMA without forced
+ * per-element rounding barriers. Non-specialized dtypes fall back to row_dot. */
+template <vitna_dtype_t DT>
+__device__ __forceinline__ float row_dot_fast(const void* w, int r, int cols, const float* x, int lane) {
+    return row_dot<DT>(w, r, cols, x, lane);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_fast<VITNA_DTYPE_Q8_0>(const void* w, int r, int cols, const float* x, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q8_0>(w, r, cols));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 2) * 34;
+        const float d = half_at(b);
+        const unsigned short* q = reinterpret_cast<const unsigned short*>(b + 2 + (c & 3) * 8);
+        const float4 a = x4[2 * c], b4 = x4[2 * c + 1];
+        const unsigned short q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+        float sq = (float)(signed char)(q0 & 0xff) * a.x;
+        sq = fmaf((float)(signed char)(q0 >> 8), a.y, sq);
+        sq = fmaf((float)(signed char)(q1 & 0xff), a.z, sq);
+        sq = fmaf((float)(signed char)(q1 >> 8), a.w, sq);
+        sq = fmaf((float)(signed char)(q2 & 0xff), b4.x, sq);
+        sq = fmaf((float)(signed char)(q2 >> 8), b4.y, sq);
+        sq = fmaf((float)(signed char)(q3 & 0xff), b4.z, sq);
+        sq = fmaf((float)(signed char)(q3 >> 8), b4.w, sq);
+        s = fmaf(d, sq, s);
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_fast<VITNA_DTYPE_Q4_K>(const void* w, int r, int cols, const float* x, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(w, r, cols));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 144;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        float sc, mn;
+        q4k_scale_min(b + 4, g, &sc, &mn);
+        const float d1 = half_at(b) * sc;
+        const float m1 = half_at(b + 2) * mn;
+        const uint2 qq = *reinterpret_cast<const uint2*>(b + 16 + 32 * (g >> 1) + l0);
+        const int shift = (g & 1) * 4;
+        const float4 a = x4[2 * c], b4 = x4[2 * c + 1];
+        const float sx = ((a.x + a.y) + (a.z + a.w)) + ((b4.x + b4.y) + (b4.z + b4.w));
+        const unsigned int w0 = qq.x >> shift;
+        const unsigned int w1 = qq.y >> shift;
+        float sq = (float)(w0 & 0x0Fu) * a.x;
+        sq = fmaf((float)((w0 >> 8) & 0x0Fu), a.y, sq);
+        sq = fmaf((float)((w0 >> 16) & 0x0Fu), a.z, sq);
+        sq = fmaf((float)((w0 >> 24) & 0x0Fu), a.w, sq);
+        sq = fmaf((float)(w1 & 0x0Fu), b4.x, sq);
+        sq = fmaf((float)((w1 >> 8) & 0x0Fu), b4.y, sq);
+        sq = fmaf((float)((w1 >> 16) & 0x0Fu), b4.z, sq);
+        sq = fmaf((float)((w1 >> 24) & 0x0Fu), b4.w, sq);
+        s = fmaf(d1, sq, fmaf(-m1, sx, s));
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_fast<VITNA_DTYPE_Q5_K>(const void* w, int r, int cols, const float* x, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q5_K>(w, r, cols));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 176;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        float sc, mn;
+        q4k_scale_min(b + 4, g, &sc, &mn);
+        const float d1 = half_at(b) * sc;
+        const float m1 = half_at(b + 2) * mn;
+        const uint2 qh = *reinterpret_cast<const uint2*>(b + 16 + l0);
+        const uint2 qq = *reinterpret_cast<const uint2*>(b + 48 + 32 * (g >> 1) + l0);
+        const int shift = (g & 1) * 4;
+        const float4 a = x4[2 * c], b4 = x4[2 * c + 1];
+        const float sx = ((a.x + a.y) + (a.z + a.w)) + ((b4.x + b4.y) + (b4.z + b4.w));
+        const unsigned int q0 = qq.x >> shift, q1 = qq.y >> shift;
+        const unsigned int h0 = qh.x >> g, h1 = qh.y >> g;
+        float sq = (float)((q0 & 0x0Fu) | ((h0 & 1u) << 4)) * a.x;
+        sq = fmaf((float)(((q0 >> 8) & 0x0Fu) | (((h0 >> 8) & 1u) << 4)), a.y, sq);
+        sq = fmaf((float)(((q0 >> 16) & 0x0Fu) | (((h0 >> 16) & 1u) << 4)), a.z, sq);
+        sq = fmaf((float)(((q0 >> 24) & 0x0Fu) | (((h0 >> 24) & 1u) << 4)), a.w, sq);
+        sq = fmaf((float)((q1 & 0x0Fu) | ((h1 & 1u) << 4)), b4.x, sq);
+        sq = fmaf((float)(((q1 >> 8) & 0x0Fu) | (((h1 >> 8) & 1u) << 4)), b4.y, sq);
+        sq = fmaf((float)(((q1 >> 16) & 0x0Fu) | (((h1 >> 16) & 1u) << 4)), b4.z, sq);
+        sq = fmaf((float)(((q1 >> 24) & 0x0Fu) | (((h1 >> 24) & 1u) << 4)), b4.w, sq);
+        s = fmaf(d1, sq, fmaf(-m1, sx, s));
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_fast<VITNA_DTYPE_Q6_K>(const void* w, int r, int cols, const float* x, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q6_K>(w, r, cols));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 210;
+        const int e0 = (c & 31) * 8, h = e0 >> 7, rr = (e0 >> 5) & 3, l0 = e0 & 31;
+        const unsigned short* lo = reinterpret_cast<const unsigned short*>(b + 64 * h + l0 + 32 * (rr & 1));
+        const unsigned short* hi = reinterpret_cast<const unsigned short*>(b + 128 + 32 * h + l0);
+        const float ds = half_at(b + 208) * (float)(signed char)b[192 + 8 * h + 2 * rr + (l0 >> 4)];
+        const int lshift = 4 * (rr >> 1), hshift = 2 * rr;
+        const float4 a = x4[2 * c], b4 = x4[2 * c + 1];
+        const float xs[8] = { a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w };
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned short l2 = lo[i], h2 = hi[i];
+            const int q0 = (((l2 >> lshift) & 0x0F) | (((h2 >> hshift) & 0x03) << 4)) - 32;
+            const int q1 = ((((l2 >> 8) >> lshift) & 0x0F) | ((((h2 >> 8) >> hshift) & 0x03) << 4)) - 32;
+            sq = fmaf((float)q0, xs[2 * i], sq);
+            sq = fmaf((float)q1, xs[2 * i + 1], sq);
+        }
+        s = fmaf(ds, sq, s);
+    }
+    return warp_sum(s);
+}
+
+/* Dual row dot product sharing input loads for paired gate/up projections in --precision fast. */
+template <vitna_dtype_t DT>
+__device__ __forceinline__ void row_dot_fast_dual(const void* wg, const void* wu, int r, int cols, const float* x, int lane,
+                                                  float* out_g, float* out_u) {
+    *out_g = row_dot_fast<DT>(wg, r, cols, x, lane);
+    *out_u = row_dot_fast<DT>(wu, r, cols, x, lane);
+}
+
+template <>
+__device__ __forceinline__ void row_dot_fast_dual<VITNA_DTYPE_Q4_K>(const void* wg, const void* wu, int r, int cols, const float* x,
+                                                                    int lane, float* out_g, float* out_u) {
+    const unsigned char* rg = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(wg, r, cols));
+    const unsigned char* ru = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(wu, r, cols));
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float sg = 0.0f, su = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const int blk_off = (c >> 5) * 144;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        const int q_off = 16 + 32 * (g >> 1) + l0;
+        const int shift = (g & 1) * 4;
+        const float4 a = x4[2 * c], b4 = x4[2 * c + 1];
+        const float sx = ((a.x + a.y) + (a.z + a.w)) + ((b4.x + b4.y) + (b4.z + b4.w));
+
+        const unsigned char* bg = rg + blk_off;
+        float scg, mng;
+        q4k_scale_min(bg + 4, g, &scg, &mng);
+        const float dg = half_at(bg) * scg, mg = half_at(bg + 2) * mng;
+        const uint2 qg = *reinterpret_cast<const uint2*>(bg + q_off);
+        const unsigned int wg0 = qg.x >> shift, wg1 = qg.y >> shift;
+        float sqg = (float)(wg0 & 0x0Fu) * a.x;
+        sqg = fmaf((float)((wg0 >> 8) & 0x0Fu), a.y, sqg);
+        sqg = fmaf((float)((wg0 >> 16) & 0x0Fu), a.z, sqg);
+        sqg = fmaf((float)((wg0 >> 24) & 0x0Fu), a.w, sqg);
+        sqg = fmaf((float)(wg1 & 0x0Fu), b4.x, sqg);
+        sqg = fmaf((float)((wg1 >> 8) & 0x0Fu), b4.y, sqg);
+        sqg = fmaf((float)((wg1 >> 16) & 0x0Fu), b4.z, sqg);
+        sqg = fmaf((float)((wg1 >> 24) & 0x0Fu), b4.w, sqg);
+        sg = fmaf(dg, sqg, fmaf(-mg, sx, sg));
+
+        const unsigned char* bu = ru + blk_off;
+        float scu, mnu;
+        q4k_scale_min(bu + 4, g, &scu, &mnu);
+        const float du = half_at(bu) * scu, mu = half_at(bu + 2) * mnu;
+        const uint2 qu = *reinterpret_cast<const uint2*>(bu + q_off);
+        const unsigned int wu0 = qu.x >> shift, wu1 = qu.y >> shift;
+        float squ = (float)(wu0 & 0x0Fu) * a.x;
+        squ = fmaf((float)((wu0 >> 8) & 0x0Fu), a.y, squ);
+        squ = fmaf((float)((wu0 >> 16) & 0x0Fu), a.z, squ);
+        squ = fmaf((float)((wu0 >> 24) & 0x0Fu), a.w, squ);
+        squ = fmaf((float)(wu1 & 0x0Fu), b4.x, squ);
+        squ = fmaf((float)((wu1 >> 8) & 0x0Fu), b4.y, squ);
+        squ = fmaf((float)((wu1 >> 16) & 0x0Fu), b4.z, squ);
+        squ = fmaf((float)((wu1 >> 24) & 0x0Fu), b4.w, squ);
+        su = fmaf(du, squ, fmaf(-mu, sx, su));
+    }
+    *out_g = warp_sum(sg);
+    *out_u = warp_sum(su);
+}
+
 /* The most elements of a vector norm_to_shared keeps in each thread's registers. */
 #define NORM_REGS 8
 
@@ -839,6 +1033,354 @@ __device__ void norm_to_shared(const float* __restrict__ x, const float* __restr
     const float inv = 1.0f / sqrtf(ss / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += THREADS) xs[i] = x[i] * inv * w[i];
     __syncthreads();
+}
+
+/* --precision fast Q8_1 shared-memory quantization and hardware dp4a dot products.
+ * Each 32-element group g stores 32 signed int8 values in xq[8*g..8*g+7], the
+ * group scale dx[g] = max(|v|) / 127, and the exact FP32 group sum sx[g] = sum(v)
+ * so quantized K-quant min terms pay zero quantization error. */
+__device__ __forceinline__ void q8_1_ptrs_bytes(unsigned char* base, int n, int32_t** xq, float** dx, float** sx) {
+    const size_t n_q = ((size_t)n + 15) & ~(size_t)15;
+    *xq = reinterpret_cast<int32_t*>(base);
+    *dx = reinterpret_cast<float*>(base + n_q);
+    *sx = *dx + (n >> 5);
+}
+
+__device__ __forceinline__ void q8_1_ptrs(float4* shared4, int n, int32_t** xq, float** dx, float** sx) {
+    q8_1_ptrs_bytes(reinterpret_cast<unsigned char*>(shared4), n, xq, dx, sx);
+}
+
+__device__ __forceinline__ void q8_1_quant_group(float v, int g, int lane, int32_t* xq, float* dx, float* sx) {
+    const float sum_v = warp_sum(v);
+    const float amax = warp_max(fabsf(v));
+    const float d = amax * (1.0f / 127.0f);
+    const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * id);
+    if (qi > 127) qi = 127;
+    else if (qi < -127) qi = -127;
+    const unsigned int b0 = (unsigned int)(unsigned char)(signed char)qi;
+    const unsigned int b1 = __shfl_xor_sync(0xffffffffu, b0, 1);
+    const unsigned int b2 = __shfl_xor_sync(0xffffffffu, b0, 2);
+    const unsigned int b3 = __shfl_xor_sync(0xffffffffu, b1, 2);
+    if ((lane & 3) == 0) xq[(g << 3) + (lane >> 2)] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    if (lane == 0) {
+        dx[g] = d;
+        sx[g] = sum_v;
+    }
+}
+
+__device__ __forceinline__ void vec_to_q8_1_shared(const float* __restrict__ x, int n, int32_t* xq, float* dx, float* sx) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ng = n >> 5;
+    for (int g = warp; g < ng; g += WARPS) {
+        q8_1_quant_group(x[(g << 5) + lane], g, lane, xq, dx, sx);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void norm_to_q8_1_shared(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
+                                                    float* red, int32_t* xq, float* dx, float* sx) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ng = n >> 5;
+    if (n <= NORM_REGS * THREADS) {
+        float xv[NORM_REGS], wv[NORM_REGS];
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < NORM_REGS; j++) {
+            const int g = warp + j * WARPS;
+            if (g < ng) {
+                const int i = (g << 5) + lane;
+                xv[j] = x[i];
+                wv[j] = w[i];
+                ss = fmaf(xv[j], xv[j], ss);
+            }
+        }
+        ss = block_sum(ss, red);
+        const float inv = rsqrtf(ss / (float)n + eps);
+#pragma unroll
+        for (int j = 0; j < NORM_REGS; j++) {
+            const int g = warp + j * WARPS;
+            if (g < ng) q8_1_quant_group(xv[j] * inv * wv[j], g, lane, xq, dx, sx);
+        }
+        __syncthreads();
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += THREADS) {
+        const float v = x[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = block_sum(ss, red);
+    const float inv = rsqrtf(ss / (float)n + eps);
+    for (int g = warp; g < ng; g += WARPS) {
+        const int i = (g << 5) + lane;
+        q8_1_quant_group(x[i] * inv * w[i], g, lane, xq, dx, sx);
+    }
+    __syncthreads();
+}
+
+template <vitna_dtype_t DT>
+__device__ __forceinline__ float row_dot_dp4a(const void* w, int r, int cols, const int32_t* xq, const float* dx, const float* sx, int lane);
+
+template <>
+__device__ __forceinline__ float row_dot_dp4a<VITNA_DTYPE_Q8_0>(const void* w, int r, int cols, const int32_t* xq, const float* dx,
+                                                                const float* sx, int lane) {
+    (void)sx;
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q8_0>(w, r, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const int blk = c >> 2;
+        const unsigned char* b = row + blk * 34;
+        const float d = half_at(b);
+        const unsigned short* q = reinterpret_cast<const unsigned short*>(b + 2 + (c & 3) * 8);
+        const int q0 = (int)((unsigned int)q[0] | ((unsigned int)q[1] << 16));
+        const int q1 = (int)((unsigned int)q[2] | ((unsigned int)q[3] << 16));
+        const int2 xv = x2[c];
+        int dp = vitna_dp4a(q0, xv.x, 0);
+        dp = vitna_dp4a(q1, xv.y, dp);
+        s = fmaf(d * dx[blk], (float)dp, s);
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_dp4a<VITNA_DTYPE_Q4_K>(const void* w, int r, int cols, const int32_t* xq, const float* dx,
+                                                                const float* sx, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(w, r, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 144;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        float sc, mn;
+        q4k_scale_min(b + 4, g, &sc, &mn);
+        const float d1 = half_at(b) * sc;
+        const float m1 = half_at(b + 2) * mn;
+        const uint2 qq = *reinterpret_cast<const uint2*>(b + 16 + 32 * (g >> 1) + l0);
+        const int shift = (g & 1) * 4;
+        const int q0 = (int)((qq.x >> shift) & 0x0F0F0F0Fu);
+        const int q1 = (int)((qq.y >> shift) & 0x0F0F0F0Fu);
+        const int2 xv = x2[c];
+        int dp = vitna_dp4a(q0, xv.x, 0);
+        dp = vitna_dp4a(q1, xv.y, dp);
+        const int sub = c >> 2;
+        s = fmaf(d1 * dx[sub], (float)dp, s);
+        if ((lane & 3) == 0) s = fmaf(-m1, sx[sub], s);
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_dp4a<VITNA_DTYPE_Q5_K>(const void* w, int r, int cols, const int32_t* xq, const float* dx,
+                                                                const float* sx, int lane) {
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q5_K>(w, r, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 176;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        float sc, mn;
+        q4k_scale_min(b + 4, g, &sc, &mn);
+        const float d1 = half_at(b) * sc;
+        const float m1 = half_at(b + 2) * mn;
+        const uint2 qh = *reinterpret_cast<const uint2*>(b + 16 + l0);
+        const uint2 qq = *reinterpret_cast<const uint2*>(b + 48 + 32 * (g >> 1) + l0);
+        const int shift = (g & 1) * 4;
+        const int q0 = (int)(((qq.x >> shift) & 0x0F0F0F0Fu) | (((qh.x >> g) & 0x01010101u) << 4));
+        const int q1 = (int)(((qq.y >> shift) & 0x0F0F0F0Fu) | (((qh.y >> g) & 0x01010101u) << 4));
+        const int2 xv = x2[c];
+        int dp = vitna_dp4a(q0, xv.x, 0);
+        dp = vitna_dp4a(q1, xv.y, dp);
+        const int sub = c >> 2;
+        s = fmaf(d1 * dx[sub], (float)dp, s);
+        if ((lane & 3) == 0) s = fmaf(-m1, sx[sub], s);
+    }
+    return warp_sum(s);
+}
+
+template <>
+__device__ __forceinline__ float row_dot_dp4a<VITNA_DTYPE_Q6_K>(const void* w, int r, int cols, const int32_t* xq, const float* dx,
+                                                                const float* sx, int lane) {
+    (void)sx;
+    const unsigned char* row = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q6_K>(w, r, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float s = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const unsigned char* b = row + (c >> 5) * 210;
+        const int e0 = (c & 31) * 8, h = e0 >> 7, rr = (e0 >> 5) & 3, l0 = e0 & 31;
+        const unsigned short* lo = reinterpret_cast<const unsigned short*>(b + 64 * h + l0 + 32 * (rr & 1));
+        const unsigned short* hi = reinterpret_cast<const unsigned short*>(b + 128 + 32 * h + l0);
+        const float ds = half_at(b + 208) * (float)(signed char)b[192 + 8 * h + 2 * rr + (l0 >> 4)];
+        const int lshift = 4 * (rr >> 1), hshift = 2 * rr;
+
+        const unsigned int lo0 = (unsigned int)lo[0] | ((unsigned int)lo[1] << 16);
+        const unsigned int hi0 = (unsigned int)hi[0] | ((unsigned int)hi[1] << 16);
+        const unsigned int u0 = ((lo0 >> lshift) & 0x0F0F0F0Fu) | (((hi0 >> hshift) & 0x03030303u) << 4);
+        const unsigned int x0 = u0 ^ 0x20202020u;
+        const unsigned int s0 = x0 & 0x20202020u;
+        const int q0 = (int)(x0 | (s0 << 1) | (s0 << 2));
+
+        const unsigned int lo1 = (unsigned int)lo[2] | ((unsigned int)lo[3] << 16);
+        const unsigned int hi1 = (unsigned int)hi[2] | ((unsigned int)hi[3] << 16);
+        const unsigned int u1 = ((lo1 >> lshift) & 0x0F0F0F0Fu) | (((hi1 >> hshift) & 0x03030303u) << 4);
+        const unsigned int x1 = u1 ^ 0x20202020u;
+        const unsigned int s1 = x1 & 0x20202020u;
+        const int q1 = (int)(x1 | (s1 << 1) | (s1 << 2));
+
+        const int2 xv = x2[c];
+        int dp = vitna_dp4a(q0, xv.x, 0);
+        dp = vitna_dp4a(q1, xv.y, dp);
+        s = fmaf(ds * dx[c >> 2], (float)dp, s);
+    }
+    return warp_sum(s);
+}
+
+template <vitna_dtype_t DT>
+__device__ __forceinline__ void row_dot_dp4a_dual(const void* wg, const void* wu, int r, int cols, const int32_t* xq,
+                                                  const float* dx, const float* sx, int lane, float* out_g, float* out_u) {
+    *out_g = row_dot_dp4a<DT>(wg, r, cols, xq, dx, sx, lane);
+    *out_u = row_dot_dp4a<DT>(wu, r, cols, xq, dx, sx, lane);
+}
+
+template <>
+__device__ __forceinline__ void row_dot_dp4a_dual<VITNA_DTYPE_Q4_K>(const void* wg, const void* wu, int r, int cols, const int32_t* xq,
+                                                                    const float* dx, const float* sx, int lane, float* out_g, float* out_u) {
+    const unsigned char* rg = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(wg, r, cols));
+    const unsigned char* ru = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(wu, r, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float sg = 0.0f, su = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const int blk_off = (c >> 5) * 144;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        const int q_off = 16 + 32 * (g >> 1) + l0;
+        const int shift = (g & 1) * 4;
+        const int sub = c >> 2;
+        const int2 xv = x2[c];
+        const float d_x = dx[sub];
+        const float s_x = sx[sub];
+
+        const unsigned char* bg = rg + blk_off;
+        float scg, mng;
+        q4k_scale_min(bg + 4, g, &scg, &mng);
+        const float dg = half_at(bg) * scg, mg = half_at(bg + 2) * mng;
+        const uint2 qg = *reinterpret_cast<const uint2*>(bg + q_off);
+        int dpg = vitna_dp4a((int)((qg.x >> shift) & 0x0F0F0F0Fu), xv.x, 0);
+        dpg = vitna_dp4a((int)((qg.y >> shift) & 0x0F0F0F0Fu), xv.y, dpg);
+        sg = fmaf(dg * d_x, (float)dpg, sg);
+        if ((lane & 3) == 0) sg = fmaf(-mg, s_x, sg);
+
+        const unsigned char* bu = ru + blk_off;
+        float scu, mnu;
+        q4k_scale_min(bu + 4, g, &scu, &mnu);
+        const float du = half_at(bu) * scu, mu = half_at(bu + 2) * mnu;
+        const uint2 qu = *reinterpret_cast<const uint2*>(bu + q_off);
+        int dpu = vitna_dp4a((int)((qu.x >> shift) & 0x0F0F0F0Fu), xv.x, 0);
+        dpu = vitna_dp4a((int)((qu.y >> shift) & 0x0F0F0F0Fu), xv.y, dpu);
+        su = fmaf(du * d_x, (float)dpu, su);
+        if ((lane & 3) == 0) su = fmaf(-mu, s_x, su);
+    }
+    *out_g = warp_sum(sg);
+    *out_u = warp_sum(su);
+}
+
+/* Paired two-row dp4a dot product on one matrix, sharing Q8_1 shared-memory loads. */
+template <vitna_dtype_t DT>
+__device__ __forceinline__ void row_dot_dp4a_pair(const void* w, int r0, int r1, int cols, const int32_t* xq,
+                                                  const float* dx, const float* sx, int lane, float* out0, float* out1) {
+    *out0 = row_dot_dp4a<DT>(w, r0, cols, xq, dx, sx, lane);
+    *out1 = row_dot_dp4a<DT>(w, r1, cols, xq, dx, sx, lane);
+}
+
+template <>
+__device__ __forceinline__ void row_dot_dp4a_pair<VITNA_DTYPE_Q4_K>(const void* w, int r0, int r1, int cols, const int32_t* xq,
+                                                                    const float* dx, const float* sx, int lane, float* out0, float* out1) {
+    const unsigned char* rw0 = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(w, r0, cols));
+    const unsigned char* rw1 = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q4_K>(w, r1, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const int blk_off = (c >> 5) * 144;
+        const int e0 = (c & 31) * 8, g = e0 >> 5, l0 = e0 & 31;
+        const int q_off = 16 + 32 * (g >> 1) + l0;
+        const int shift = (g & 1) * 4;
+        const int sub = c >> 2;
+        const int2 xv = x2[c];
+        const float d_x = dx[sub];
+        const float s_x = sx[sub];
+
+        const unsigned char* b0 = rw0 + blk_off;
+        float sc0, mn0;
+        q4k_scale_min(b0 + 4, g, &sc0, &mn0);
+        const float d0 = half_at(b0) * sc0, m0 = half_at(b0 + 2) * mn0;
+        const uint2 q0 = *reinterpret_cast<const uint2*>(b0 + q_off);
+        int dp0 = vitna_dp4a((int)((q0.x >> shift) & 0x0F0F0F0Fu), xv.x, 0);
+        dp0 = vitna_dp4a((int)((q0.y >> shift) & 0x0F0F0F0Fu), xv.y, dp0);
+        s0 = fmaf(d0 * d_x, (float)dp0, s0);
+        if ((lane & 3) == 0) s0 = fmaf(-m0, s_x, s0);
+
+        const unsigned char* b1 = rw1 + blk_off;
+        float sc1, mn1;
+        q4k_scale_min(b1 + 4, g, &sc1, &mn1);
+        const float d1 = half_at(b1) * sc1, m1 = half_at(b1 + 2) * mn1;
+        const uint2 q1 = *reinterpret_cast<const uint2*>(b1 + q_off);
+        int dp1 = vitna_dp4a((int)((q1.x >> shift) & 0x0F0F0F0Fu), xv.x, 0);
+        dp1 = vitna_dp4a((int)((q1.y >> shift) & 0x0F0F0F0Fu), xv.y, dp1);
+        s1 = fmaf(d1 * d_x, (float)dp1, s1);
+        if ((lane & 3) == 0) s1 = fmaf(-m1, s_x, s1);
+    }
+    *out0 = warp_sum(s0);
+    *out1 = warp_sum(s1);
+}
+
+template <>
+__device__ __forceinline__ void row_dot_dp4a_pair<VITNA_DTYPE_Q6_K>(const void* w, int r0, int r1, int cols, const int32_t* xq,
+                                                                    const float* dx, const float* sx, int lane, float* out0, float* out1) {
+    (void)sx;
+    const unsigned char* rw0 = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q6_K>(w, r0, cols));
+    const unsigned char* rw1 = static_cast<const unsigned char*>(row_at<VITNA_DTYPE_Q6_K>(w, r1, cols));
+    const int2* x2 = reinterpret_cast<const int2*>(xq);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int c = lane; c < cols / 8; c += 32) {
+        const int blk_off = (c >> 5) * 210;
+        const int e0 = (c & 31) * 8, h = e0 >> 7, rr = (e0 >> 5) & 3, l0 = e0 & 31;
+        const int lo_off = 64 * h + l0 + 32 * (rr & 1);
+        const int hi_off = 128 + 32 * h + l0;
+        const int sc_off = 192 + 8 * h + 2 * rr + (l0 >> 4);
+        const int lshift = 4 * (rr >> 1), hshift = 2 * rr;
+        const int2 xv = x2[c];
+        const float d_x = dx[c >> 2];
+
+        const unsigned char* b0 = rw0 + blk_off;
+        const unsigned short* lo0p = reinterpret_cast<const unsigned short*>(b0 + lo_off);
+        const unsigned short* hi0p = reinterpret_cast<const unsigned short*>(b0 + hi_off);
+        const float ds0 = half_at(b0 + 208) * (float)(signed char)b0[sc_off];
+        const unsigned int u00 = ((((unsigned int)lo0p[0] | ((unsigned int)lo0p[1] << 16)) >> lshift) & 0x0F0F0F0Fu) |
+                                 (((((unsigned int)hi0p[0] | ((unsigned int)hi0p[1] << 16)) >> hshift) & 0x03030303u) << 4);
+        const unsigned int x00 = u00 ^ 0x20202020u, sg00 = x00 & 0x20202020u;
+        const unsigned int u01 = ((((unsigned int)lo0p[2] | ((unsigned int)lo0p[3] << 16)) >> lshift) & 0x0F0F0F0Fu) |
+                                 (((((unsigned int)hi0p[2] | ((unsigned int)hi0p[3] << 16)) >> hshift) & 0x03030303u) << 4);
+        const unsigned int x01 = u01 ^ 0x20202020u, sg01 = x01 & 0x20202020u;
+        int dp0 = vitna_dp4a((int)(x00 | (sg00 << 1) | (sg00 << 2)), xv.x, 0);
+        dp0 = vitna_dp4a((int)(x01 | (sg01 << 1) | (sg01 << 2)), xv.y, dp0);
+        acc0 = fmaf(ds0 * d_x, (float)dp0, acc0);
+
+        const unsigned char* b1 = rw1 + blk_off;
+        const unsigned short* lo1p = reinterpret_cast<const unsigned short*>(b1 + lo_off);
+        const unsigned short* hi1p = reinterpret_cast<const unsigned short*>(b1 + hi_off);
+        const float ds1 = half_at(b1 + 208) * (float)(signed char)b1[sc_off];
+        const unsigned int u10 = ((((unsigned int)lo1p[0] | ((unsigned int)lo1p[1] << 16)) >> lshift) & 0x0F0F0F0Fu) |
+                                 (((((unsigned int)hi1p[0] | ((unsigned int)hi1p[1] << 16)) >> hshift) & 0x03030303u) << 4);
+        const unsigned int x10 = u10 ^ 0x20202020u, sg10 = x10 & 0x20202020u;
+        const unsigned int u11 = ((((unsigned int)lo1p[2] | ((unsigned int)lo1p[3] << 16)) >> lshift) & 0x0F0F0F0Fu) |
+                                 (((((unsigned int)hi1p[2] | ((unsigned int)hi1p[3] << 16)) >> hshift) & 0x03030303u) << 4);
+        const unsigned int x11 = u11 ^ 0x20202020u, sg11 = x11 & 0x20202020u;
+        int dp1 = vitna_dp4a((int)(x10 | (sg10 << 1) | (sg10 << 2)), xv.x, 0);
+        dp1 = vitna_dp4a((int)(x11 | (sg11 << 1) | (sg11 << 2)), xv.y, dp1);
+        acc1 = fmaf(ds1 * d_x, (float)dp1, acc1);
+    }
+    *out0 = warp_sum(acc0);
+    *out1 = warp_sum(acc1);
 }
 
 /* The one kernel a step launches outside the graphs: it says which token to
@@ -1647,6 +2189,471 @@ __global__ void experts_mix_kernel(const float* __restrict__ y, mix_t m, float* 
         float sum = 0.0f;
         for (int i = 0; i < m.k; i++) sum = __fadd_rn(sum, __fmul_rn(y[(size_t)m.at[i] * hidden + r], m.weight[i]));
         x[r] = x[r] + sum;
+    }
+}
+
+/* --- Static-resident MoE decode kernels (zero host-sync, CUDA-graph capturable) --- */
+
+/* On-device top-k + exact softmax routing matching model.c's route() + exact.c's
+ * vitna_route_softmax_exact() bit for bit. For E <= THREADS, loads logits once
+ * to shared memory, computes block max and all E vitna_exp_dev values in parallel
+ * across the block, then executes the sequential sum and top-k tie-break in
+ * shared memory on thread 0 so IEEE rounding order is preserved bit for bit. */
+__global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+                                        float* __restrict__ out_w, int E, int K, int renormalize) {
+    __shared__ float s_logits[THREADS];
+    __shared__ float s_exp[THREADS];
+    __shared__ float s_red[WARPS];
+    const int tid = (int)threadIdx.x;
+    if (E <= THREADS) {
+        const float lv = tid < E ? logits[tid] : NEG_INF;
+        if (tid < E) s_logits[tid] = lv;
+        const float mx = block_max(lv, s_red);
+        if (tid < E) s_exp[tid] = vitna_exp_dev(__fsub_rn(lv, mx));
+        __syncthreads();
+        if (tid != 0) return;
+
+        unsigned int taken[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        int32_t order[EXPERTS_MAX];
+        for (int i = 0; i < K; i++) {
+            int32_t best = -1;
+            float best_v = NEG_INF;
+            for (int e = 0; e < E; e++) {
+                if (taken[e >> 5] & (1u << (e & 31))) continue;
+                const float v = s_logits[e];
+                if (best < 0 || v > best_v) {
+                    best = e;
+                    best_v = v;
+                }
+            }
+            order[i] = best;
+            taken[best >> 5] |= (1u << (best & 31));
+        }
+        for (int i = 1; i < K; i++) {
+            const int32_t v = order[i];
+            int j = i;
+            for (; j > 0 && order[j - 1] > v; j--) order[j] = order[j - 1];
+            order[j] = v;
+        }
+        float sum = 0.0f;
+        for (int e = 0; e < E; e++) sum = __fadd_rn(sum, s_exp[e]);
+        float w[EXPERTS_MAX];
+        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(s_exp[order[k]], sum);
+        if (renormalize) {
+            float share[EXPERTS_MAX];
+            for (int k = 0; k < K; k++) share[k] = w[k];
+            for (int i = 1; i < K; i++) {
+                const float s = share[i];
+                int j = i;
+                for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
+                share[j] = s;
+            }
+            float total = 0.0f;
+            for (int k = 0; k < K; k++) total = __fadd_rn(total, share[k]);
+            for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+        }
+        for (int k = 0; k < K; k++) {
+            out_ids[k] = order[k];
+            out_w[k] = w[k];
+        }
+        return;
+    }
+
+    if (tid != 0) return;
+    int32_t order[EXPERTS_MAX];
+    for (int i = 0; i < K; i++) {
+        int32_t best = -1;
+        for (int e = 0; e < E; e++) {
+            bool is_taken = false;
+            for (int j = 0; j < i && !is_taken; j++) is_taken = (order[j] == e);
+            if (!is_taken && (best < 0 || logits[e] > logits[best])) best = e;
+        }
+        order[i] = best;
+    }
+    for (int i = 1; i < K; i++) {
+        const int32_t v = order[i];
+        int j = i;
+        for (; j > 0 && order[j - 1] > v; j--) order[j] = order[j - 1];
+        order[j] = v;
+    }
+    float mx = logits[0];
+    for (int e = 1; e < E; e++) if (logits[e] > mx) mx = logits[e];
+    float sum = 0.0f;
+    for (int e = 0; e < E; e++) sum = __fadd_rn(sum, vitna_exp_dev(__fsub_rn(logits[e], mx)));
+    float w[EXPERTS_MAX];
+    for (int k = 0; k < K; k++) w[k] = __fdiv_rn(vitna_exp_dev(__fsub_rn(logits[order[k]], mx)), sum);
+    if (renormalize) {
+        float share[EXPERTS_MAX];
+        for (int k = 0; k < K; k++) share[k] = w[k];
+        for (int i = 1; i < K; i++) {
+            const float s = share[i];
+            int j = i;
+            for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
+            share[j] = s;
+        }
+        float total = 0.0f;
+        for (int k = 0; k < K; k++) total = __fadd_rn(total, share[k]);
+        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+    }
+    for (int k = 0; k < K; k++) {
+        out_ids[k] = order[k];
+        out_w[k] = w[k];
+    }
+}
+
+/* Exact static-resident gate + up + SiLU: bit-for-bit identical to experts_in_kernel. */
+template <vitna_dtype_t DT>
+__global__ void experts_in_static_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                         const unsigned char* __restrict__ layer_base, size_t expert_stride, size_t off_up,
+                                         const int32_t* __restrict__ sel_ids, int k_used, float* __restrict__ act,
+                                         int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ float red[WARPS];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    float* xs = reinterpret_cast<float*>(shared4);
+    if ((int)threadIdx.x < k_used) s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+    norm_to_shared(x, norm_w, xs, hidden, eps, red);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int units = k_used * intermediate;
+    for (int u = blockIdx.x * WARPS + warp; u < units; u += gridDim.x * WARPS) {
+        const int k = u / intermediate, r = u % intermediate;
+        const unsigned char* base = layer_base + (size_t)s_ids[k] * expert_stride;
+        const float g = row_dot<DT>(base, r, hidden, xs, lane);
+        const float v = row_dot<DT>(base + off_up, r, hidden, xs, lane);
+        if (lane == 0) act[u] = expert_act(g, v);
+    }
+}
+
+/* Exact static-resident down projection + weighted sum into residual: bit-for-bit
+ * identical to experts_down_kernel, staging one expert's activation (intermediate
+ * floats, 4 KB for OLMoE vs 32 KB in experts_down_kernel) into shared memory at
+ * a time for full SM occupancy without L1 cache thrashing. */
+template <vitna_dtype_t DT>
+__global__ void experts_down_static_kernel(const float* __restrict__ act, const unsigned char* __restrict__ layer_base,
+                                           size_t expert_stride, size_t off_down, const int32_t* __restrict__ sel_ids,
+                                           const float* __restrict__ sel_w, int k_used, float* __restrict__ x,
+                                           int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    __shared__ float s_w[EXPERTS_MAX];
+    float* as = reinterpret_cast<float*>(shared4);
+    if ((int)threadIdx.x < k_used) {
+        s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+        s_w[threadIdx.x] = sel_w[threadIdx.x];
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int n4 = intermediate / 4;
+    for (int r_base = blockIdx.x * WARPS; r_base < hidden; r_base += gridDim.x * WARPS) {
+        const int r = r_base + warp;
+        float sum = 0.0f;
+        for (int k = 0; k < k_used; k++) {
+            __syncthreads();
+            const float4* src = reinterpret_cast<const float4*>(act + (size_t)k * intermediate);
+            for (int i = threadIdx.x; i < n4; i += THREADS) shared4[i] = src[i];
+            __syncthreads();
+            if (r < hidden) {
+                const void* down = layer_base + (size_t)s_ids[k] * expert_stride + off_down;
+                const float y = row_dot<DT>(down, r, intermediate, as, lane);
+                sum = __fadd_rn(sum, __fmul_rn(y, s_w[k]));
+            }
+        }
+        if (r < hidden && lane == 0) x[r] = x[r] + sum;
+    }
+}
+
+/* --precision fast static-resident gate + up + SiLU (FP32 fallback for non-dp4a dtypes). */
+template <vitna_dtype_t DT>
+__global__ void experts_in_static_fast_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                              const unsigned char* __restrict__ layer_base, size_t expert_stride, size_t off_up,
+                                              const int32_t* __restrict__ sel_ids, int k_used, float* __restrict__ act,
+                                              int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ float red[WARPS];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    float* xs = reinterpret_cast<float*>(shared4);
+    if ((int)threadIdx.x < k_used) s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+    norm_to_shared(x, norm_w, xs, hidden, eps, red);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int units = k_used * intermediate;
+    for (int u = blockIdx.x * WARPS + warp; u < units; u += gridDim.x * WARPS) {
+        const int k = u / intermediate, r = u % intermediate;
+        const unsigned char* base = layer_base + (size_t)s_ids[k] * expert_stride;
+        float g, v;
+        row_dot_fast_dual<DT>(base, base + off_up, r, hidden, xs, lane, &g, &v);
+        if (lane == 0) act[u] = __fdividef(g, 1.0f + __expf(-g)) * v;
+    }
+}
+
+/* --precision fast static-resident down projection (FP32 fallback for non-dp4a dtypes). */
+template <vitna_dtype_t DT>
+__global__ void experts_down_static_fast_kernel(const float* __restrict__ act, const unsigned char* __restrict__ layer_base,
+                                                size_t expert_stride, size_t off_down, const int32_t* __restrict__ sel_ids,
+                                                const float* __restrict__ sel_w, int k_used, float* __restrict__ x,
+                                                int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    __shared__ float s_w[EXPERTS_MAX];
+    float* as = reinterpret_cast<float*>(shared4);
+    if ((int)threadIdx.x < k_used) {
+        s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+        s_w[threadIdx.x] = sel_w[threadIdx.x];
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int n4 = intermediate / 4;
+    for (int r_base = blockIdx.x * WARPS; r_base < hidden; r_base += gridDim.x * WARPS) {
+        const int r = r_base + warp;
+        float sum = 0.0f;
+        for (int k = 0; k < k_used; k++) {
+            __syncthreads();
+            const float4* src = reinterpret_cast<const float4*>(act + (size_t)k * intermediate);
+            for (int i = threadIdx.x; i < n4; i += THREADS) shared4[i] = src[i];
+            __syncthreads();
+            if (r < hidden) {
+                const void* down = layer_base + (size_t)s_ids[k] * expert_stride + off_down;
+                const float y = row_dot_fast<DT>(down, r, intermediate, as, lane);
+                sum = fmaf(y, s_w[k], sum);
+            }
+        }
+        if (r < hidden && lane == 0) x[r] = x[r] + sum;
+    }
+}
+
+/* --precision fast matvec_add and head kernels (FP32 fallback for non-dp4a dtypes). */
+template <vitna_dtype_t DT>
+__global__ void matvec_add_fast_kernel(const void* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = blockIdx.x * WARPS + warp; r < rows; r += gridDim.x * WARPS) {
+        const float s = row_dot_fast<DT>(w, r, cols, x, lane);
+        if (lane == 0) y[r] = y[r] + s;
+    }
+}
+
+template <vitna_dtype_t DT>
+__global__ void head_fast_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                 const void* __restrict__ w, float* __restrict__ logits, int hidden, int vocab) {
+    extern __shared__ float4 shared4[];
+    __shared__ float red[WARPS];
+    float* xs = reinterpret_cast<float*>(shared4);
+    norm_to_shared(x, norm_w, xs, hidden, eps, red);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = blockIdx.x * WARPS + warp; r < vocab; r += gridDim.x * WARPS) {
+        const float s = row_dot_fast<DT>(w, r, hidden, xs, lane);
+        if (lane == 0) logits[r] = s;
+    }
+}
+
+/* --precision fast Q8_1 pre-quantization kernels (1 launch per activation vector,
+ * staying hot in L2 cache so matvec blocks skip redundant RMSNorm and quantization). */
+__global__ void norm_to_q8_1_global_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, int n, float eps,
+                                           unsigned char* __restrict__ dst_q8) {
+    __shared__ float red[WARPS];
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs_bytes(dst_q8, n, &xq, &dx, &sx);
+    norm_to_q8_1_shared(x, norm_w, n, eps, red, xq, dx, sx);
+}
+
+__global__ void vec_to_q8_1_global_kernel(const float* __restrict__ x, int n, unsigned char* __restrict__ dst_q8) {
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs_bytes(dst_q8, n, &xq, &dx, &sx);
+    vec_to_q8_1_shared(x, n, xq, dx, sx);
+}
+
+__global__ void vec_to_q8_1_batch_kernel(const float* __restrict__ act, int n, unsigned char* __restrict__ dst_q8, size_t q8_stride) {
+    const int k = (int)blockIdx.x;
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs_bytes(dst_q8 + (size_t)k * q8_stride, n, &xq, &dx, &sx);
+    vec_to_q8_1_shared(act + (size_t)k * n, n, xq, dx, sx);
+}
+
+/* --precision fast Q8_1 x quantized hardware dp4a kernels for static-resident decode. */
+template <vitna_dtype_t DT, vitna_dtype_t DTV>
+__global__ void attn_in_dp4a_kernel(const unsigned char* __restrict__ src_q8, int q8_n4,
+                                    const void* __restrict__ wq, const void* __restrict__ wk, const void* __restrict__ wv,
+                                    float* __restrict__ q, float* __restrict__ kc, float* __restrict__ vc,
+                                    const float* __restrict__ cos_all, const float* __restrict__ sin_all,
+                                    const row_t* __restrict__ rows, size_t seq_stride, int hidden, int n_heads, int n_kv_heads, int head_dim,
+                                    float* __restrict__ k_raw) {
+    extern __shared__ float4 shared4[];
+    const float4* src4 = reinterpret_cast<const float4*>(src_q8);
+    for (int i = threadIdx.x; i < q8_n4; i += THREADS) shared4[i] = src4[i];
+    __syncthreads();
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs(shared4, hidden, &xq, &dx, &sx);
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int half = head_dim / 2;
+    const int kv_dim = n_kv_heads * head_dim;
+    const size_t pos = (size_t)rows[0].pos;
+    const float* cos_t = cos_all + pos * half;
+    const float* sin_t = sin_all + pos * half;
+    float* k = kc + (size_t)rows[0].seq * seq_stride + pos * kv_dim;
+    float* v = vc + (size_t)rows[0].seq * seq_stride + pos * kv_dim;
+    const int units_q = n_heads * half, units_qk = units_q + n_kv_heads * half;
+    const int units = units_qk + kv_dim / 2;
+    for (int u = blockIdx.x * WARPS + warp; u < units; u += gridDim.x * WARPS) {
+        if (u < units_qk) {
+            const bool is_q = u < units_q;
+            const int uu = is_q ? u : u - units_q;
+            const int j = uu % half;
+            const int ra = (uu / half) * head_dim + j, rb = ra + half;
+            const void* w = is_q ? wq : wk;
+            float a, b;
+            row_dot_dp4a_pair<DT>(w, ra, rb, hidden, xq, dx, sx, lane, &a, &b);
+            if (lane == 0 && k_raw) {
+                float* out = is_q ? q : k_raw;
+                out[ra] = a;
+                out[rb] = b;
+            } else if (lane == 0) {
+                float* out = is_q ? q : k;
+                out[ra] = a * cos_t[j] - b * sin_t[j];
+                out[rb] = b * cos_t[j] + a * sin_t[j];
+            }
+        } else {
+            const int ra = 2 * (u - units_qk);
+            float a, b;
+            row_dot_dp4a_pair<DTV>(wv, ra, ra + 1, hidden, xq, dx, sx, lane, &a, &b);
+            if (lane == 0) {
+                v[ra] = a;
+                v[ra + 1] = b;
+            }
+        }
+    }
+}
+
+template <vitna_dtype_t DT>
+__global__ void matvec_add_dp4a_kernel(const void* __restrict__ w, const unsigned char* __restrict__ src_q8, int q8_n4,
+                                       float* __restrict__ y, int rows, int cols) {
+    extern __shared__ float4 shared4[];
+    const float4* src4 = reinterpret_cast<const float4*>(src_q8);
+    for (int i = threadIdx.x; i < q8_n4; i += THREADS) shared4[i] = src4[i];
+    __syncthreads();
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs(shared4, cols, &xq, &dx, &sx);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int pairs = (rows + 1) / 2;
+    for (int u = blockIdx.x * WARPS + warp; u < pairs; u += gridDim.x * WARPS) {
+        const int r0 = 2 * u, r1 = r0 + 1;
+        if (r1 < rows) {
+            float s0, s1;
+            row_dot_dp4a_pair<DT>(w, r0, r1, cols, xq, dx, sx, lane, &s0, &s1);
+            if (lane == 0) {
+                y[r0] = y[r0] + s0;
+                y[r1] = y[r1] + s1;
+            }
+        } else {
+            const float s0 = row_dot_dp4a<DT>(w, r0, cols, xq, dx, sx, lane);
+            if (lane == 0) y[r0] = y[r0] + s0;
+        }
+    }
+}
+
+template <vitna_dtype_t DT>
+__global__ void experts_in_static_dp4a_kernel(const unsigned char* __restrict__ src_q8, int q8_n4,
+                                              const unsigned char* __restrict__ layer_base, size_t expert_stride, size_t off_up,
+                                              const int32_t* __restrict__ sel_ids, int k_used, float* __restrict__ act,
+                                              int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    const float4* src4 = reinterpret_cast<const float4*>(src_q8);
+    for (int i = threadIdx.x; i < q8_n4; i += THREADS) shared4[i] = src4[i];
+    if ((int)threadIdx.x < k_used) s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+    __syncthreads();
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs(shared4, hidden, &xq, &dx, &sx);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int units = k_used * intermediate;
+    for (int u = blockIdx.x * WARPS + warp; u < units; u += gridDim.x * WARPS) {
+        const int k = u / intermediate, r = u % intermediate;
+        const unsigned char* base = layer_base + (size_t)s_ids[k] * expert_stride;
+        float g, v;
+        row_dot_dp4a_dual<DT>(base, base + off_up, r, hidden, xq, dx, sx, lane, &g, &v);
+        if (lane == 0) act[u] = __fdividef(g, 1.0f + __expf(-g)) * v;
+    }
+}
+
+template <vitna_dtype_t DT>
+__global__ void experts_down_static_dp4a_kernel(const unsigned char* __restrict__ src_q8_act, size_t q8_stride,
+                                                const unsigned char* __restrict__ layer_base, size_t expert_stride, size_t off_down,
+                                                const int32_t* __restrict__ sel_ids, const float* __restrict__ sel_w, int k_used,
+                                                float* __restrict__ x, int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ int32_t s_ids[EXPERTS_MAX];
+    __shared__ float s_w[EXPERTS_MAX];
+    const int total_n4 = (int)((size_t)k_used * q8_stride / sizeof(float4));
+    const float4* src4 = reinterpret_cast<const float4*>(src_q8_act);
+    for (int i = threadIdx.x; i < total_n4; i += THREADS) shared4[i] = src4[i];
+    if ((int)threadIdx.x < k_used) {
+        s_ids[threadIdx.x] = sel_ids[threadIdx.x];
+        s_w[threadIdx.x] = sel_w[threadIdx.x];
+    }
+    __syncthreads();
+    unsigned char* smem = reinterpret_cast<unsigned char*>(shared4);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int pairs = (hidden + 1) / 2;
+    for (int u = blockIdx.x * WARPS + warp; u < pairs; u += gridDim.x * WARPS) {
+        const int r0 = 2 * u, r1 = r0 + 1;
+        if (r1 < hidden) {
+            float sum0 = 0.0f, sum1 = 0.0f;
+            for (int k = 0; k < k_used; k++) {
+                int32_t* xq;
+                float *dx, *sx;
+                q8_1_ptrs_bytes(smem + (size_t)k * q8_stride, intermediate, &xq, &dx, &sx);
+                const void* down = layer_base + (size_t)s_ids[k] * expert_stride + off_down;
+                float y0, y1;
+                row_dot_dp4a_pair<DT>(down, r0, r1, intermediate, xq, dx, sx, lane, &y0, &y1);
+                sum0 = fmaf(y0, s_w[k], sum0);
+                sum1 = fmaf(y1, s_w[k], sum1);
+            }
+            if (lane == 0) {
+                x[r0] = x[r0] + sum0;
+                x[r1] = x[r1] + sum1;
+            }
+        } else {
+            float sum0 = 0.0f;
+            for (int k = 0; k < k_used; k++) {
+                int32_t* xq;
+                float *dx, *sx;
+                q8_1_ptrs_bytes(smem + (size_t)k * q8_stride, intermediate, &xq, &dx, &sx);
+                const void* down = layer_base + (size_t)s_ids[k] * expert_stride + off_down;
+                const float y0 = row_dot_dp4a<DT>(down, r0, intermediate, xq, dx, sx, lane);
+                sum0 = fmaf(y0, s_w[k], sum0);
+            }
+            if (lane == 0) x[r0] = x[r0] + sum0;
+        }
+    }
+}
+
+template <vitna_dtype_t DT>
+__global__ void head_dp4a_kernel(const unsigned char* __restrict__ src_q8, int q8_n4,
+                                 const void* __restrict__ w, float* __restrict__ logits, int hidden, int vocab) {
+    extern __shared__ float4 shared4[];
+    const float4* src4 = reinterpret_cast<const float4*>(src_q8);
+    for (int i = threadIdx.x; i < q8_n4; i += THREADS) shared4[i] = src4[i];
+    __syncthreads();
+    int32_t* xq;
+    float *dx, *sx;
+    q8_1_ptrs(shared4, hidden, &xq, &dx, &sx);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int pairs = (vocab + 1) / 2;
+    for (int u = blockIdx.x * WARPS + warp; u < pairs; u += gridDim.x * WARPS) {
+        const int r0 = 2 * u, r1 = r0 + 1;
+        if (r1 < vocab) {
+            float s0, s1;
+            row_dot_dp4a_pair<DT>(w, r0, r1, hidden, xq, dx, sx, lane, &s0, &s1);
+            if (lane == 0) {
+                logits[r0] = s0;
+                logits[r1] = s1;
+            }
+        } else {
+            const float s0 = row_dot_dp4a<DT>(w, r0, hidden, xq, dx, sx, lane);
+            if (lane == 0) logits[r0] = s0;
+        }
     }
 }
 
@@ -3028,6 +4035,47 @@ static void unreachable_dtype(vitna_dtype_t dtype, const char* kernel) {
     abort();
 }
 
+static inline bool dtype_uses_dp4a(vitna_dtype_t dtype) {
+    return dtype == VITNA_DTYPE_Q8_0 || dtype == VITNA_DTYPE_Q4_K || dtype == VITNA_DTYPE_Q5_K || dtype == VITNA_DTYPE_Q6_K;
+}
+
+static inline size_t q8_1_shared_bytes(int n) {
+    const size_t n_q = ((size_t)n + 15) & ~(size_t)15;
+    const size_t n_g = (size_t)(n / 32);
+    return (n_q + 2 * n_g * sizeof(float) + 15) & ~(size_t)15;
+}
+
+#define LAUNCH_DP4A(dtype, KERNEL, grid, shared, stream, ...)                                                 \
+    do {                                                                                                      \
+        switch (dtype) {                                                                                      \
+            case VITNA_DTYPE_Q8_0: KERNEL<VITNA_DTYPE_Q8_0><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+            case VITNA_DTYPE_Q4_K: KERNEL<VITNA_DTYPE_Q4_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+            case VITNA_DTYPE_Q5_K: KERNEL<VITNA_DTYPE_Q5_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+            case VITNA_DTYPE_Q6_K: KERNEL<VITNA_DTYPE_Q6_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+            default: unreachable_dtype(dtype, #KERNEL);                                                       \
+        }                                                                                                     \
+    } while (0)
+
+#define LAUNCH_QKV_DP4A_V(KERNEL, A, v, grid, shared, stream, ...)                                            \
+    switch (v) {                                                                                              \
+        case VITNA_DTYPE_Q8_0: KERNEL<A, VITNA_DTYPE_Q8_0><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+        case VITNA_DTYPE_Q4_K: KERNEL<A, VITNA_DTYPE_Q4_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+        case VITNA_DTYPE_Q5_K: KERNEL<A, VITNA_DTYPE_Q5_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+        case VITNA_DTYPE_Q6_K: KERNEL<A, VITNA_DTYPE_Q6_K><<<grid, THREADS, shared, stream>>>(__VA_ARGS__); break; \
+        default: unreachable_dtype(v, #KERNEL);                                                               \
+    }
+
+#define LAUNCH_QKV_DP4A(qk, v, KERNEL, grid, shared, stream, ...)                                             \
+    do {                                                                                                      \
+        switch (qk) {                                                                                         \
+            case VITNA_DTYPE_Q8_0: LAUNCH_QKV_DP4A_V(KERNEL, VITNA_DTYPE_Q8_0, v, grid, shared, stream, __VA_ARGS__) break; \
+            case VITNA_DTYPE_Q4_K: LAUNCH_QKV_DP4A_V(KERNEL, VITNA_DTYPE_Q4_K, v, grid, shared, stream, __VA_ARGS__) break; \
+            case VITNA_DTYPE_Q5_K: LAUNCH_QKV_DP4A_V(KERNEL, VITNA_DTYPE_Q5_K, v, grid, shared, stream, __VA_ARGS__) break; \
+            case VITNA_DTYPE_Q6_K: LAUNCH_QKV_DP4A_V(KERNEL, VITNA_DTYPE_Q6_K, v, grid, shared, stream, __VA_ARGS__) break; \
+            default: unreachable_dtype(qk, #KERNEL);                                                          \
+        }                                                                                                     \
+    } while (0)
+
 /* Whether a layer's query and key dtype and its value dtype pair as
  * LAUNCH_QKV instantiates them. */
 static bool qkv_pairs(vitna_dtype_t qk, vitna_dtype_t v) {
@@ -3249,6 +4297,111 @@ static void enqueue_head(const struct vitna_cuda_model* g) {
     enqueue_head_of(g, g->x);
 }
 
+/* The head of a static-resident MoE step: hardware dp4a quantized matvec when
+ * --precision fast and the output dtype supports Q8_1 x quantized dp4a, fast
+ * factored FP32 otherwise, and exact in --precision exact. */
+static void enqueue_moe_static_head(const struct vitna_cuda_model* g) {
+    if (g->fast) {
+        if (dtype_uses_dp4a(g->lm_head.dtype) && g->hidden % 32 == 0) {
+            const size_t q8_bytes = q8_1_shared_bytes(g->hidden);
+            norm_to_q8_1_global_kernel<<<1, THREADS, 0, g->stream>>>(g->x, g->final_norm, g->hidden, g->eps, g->d_q8_vec);
+            LAUNCH_DP4A(g->lm_head.dtype, head_dp4a_kernel, grid_for(g, (g->vocab + 1) / 2), q8_bytes, g->stream,
+                        g->d_q8_vec, (int)(q8_bytes / sizeof(float4)), g->lm_head.w, g->logits, g->hidden, g->vocab);
+        } else {
+            LAUNCH(g->lm_head.dtype, head_fast_kernel, grid_for(g, g->vocab), (size_t)g->hidden * sizeof(float), g->stream,
+                   g->x, g->final_norm, g->eps, g->lm_head.w, g->logits, g->hidden, g->vocab);
+        }
+    } else {
+        enqueue_head_of(g, g->x);
+    }
+}
+
+/* One layer of a static-resident MoE step: attention, router, on-device expert
+ * selection, and static-resident expert MLP with zero host synchronization. */
+static void enqueue_moe_static_layer(const struct vitna_cuda_model* g, int l, int attn_n) {
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden, I = g->intermediate, E = g->n_experts, K = g->n_used;
+    const int hd = g->head_dim, half = hd / 2;
+    const int q_dim = g->n_heads * hd, kv_dim = g->n_kv_heads * hd;
+    const int group = g->n_heads / g->n_kv_heads;
+    const size_t seq_stride = (size_t)g->ctx * kv_dim;
+    const dlayer_t* L = &g->layers[l];
+    float *kc, *vc;
+    layer_cache(g, l, &kc, &vc);
+
+    const unsigned int attn_units = (unsigned int)((g->n_heads + g->n_kv_heads) * half + kv_dim / 2);
+    if (g->fast && dtype_uses_dp4a(L->q.dtype) && dtype_uses_dp4a(L->v.dtype) && H % 32 == 0) {
+        const size_t q8_h = q8_1_shared_bytes(H);
+        norm_to_q8_1_global_kernel<<<1, THREADS, 0, s>>>(g->x, L->attn_norm, H, g->eps, g->d_q8_vec);
+        LAUNCH_QKV_DP4A(L->q.dtype, L->v.dtype, attn_in_dp4a_kernel, grid_for(g, (int)attn_units), q8_h, s,
+                        g->d_q8_vec, (int)(q8_h / sizeof(float4)), L->q.w, L->k.w, L->v.w, g->q, kc, vc, g->cos_t, g->sin_t, g->rows,
+                        seq_stride, H, g->n_heads, g->n_kv_heads, hd, L->q_norm ? g->k_raw : (float*)NULL);
+    } else {
+        LAUNCH_QKV(L->q.dtype, L->v.dtype, attn_in_kernel, grid_for(g, (int)attn_units), (size_t)H * sizeof(float),
+                   s, g->x, L->attn_norm, g->eps, L->q.w, L->k.w, L->v.w, g->q, kc, vc, g->cos_t, g->sin_t, g->rows, seq_stride, H, g->n_heads,
+                   g->n_kv_heads, hd, L->q_norm ? g->k_raw : (float*)NULL);
+    }
+    if (L->q_norm) enqueue_qk_norm(g, s, L, g->q, g->k_raw, kc, g->rows, seq_stride, 1);
+    if (attn_n > attention_reach(g)) {
+        launch_attention_long(g, 1, attn_n, g->q, kc, vc, g->att, g->rows, 0);
+    } else {
+        attention_kernel<<<dim3(1, g->n_kv_heads, ATTENTION_SPLITS), THREADS, attention_shared(g), s>>>(
+            g->q, kc, vc, g->att, g->part_m, g->part_l, g->part_o, g->done, g->rows, seq_stride, hd, kv_dim, group, g->scale, 0, attention_reach(g));
+    }
+    if (g->fast && dtype_uses_dp4a(L->o.dtype) && q_dim % 32 == 0) {
+        const size_t q8_q = q8_1_shared_bytes(q_dim);
+        vec_to_q8_1_global_kernel<<<1, THREADS, 0, s>>>(g->att, q_dim, g->d_q8_vec);
+        LAUNCH_DP4A(L->o.dtype, matvec_add_dp4a_kernel, grid_for(g, (H + 1) / 2), q8_q, s, L->o.w, g->d_q8_vec,
+                    (int)(q8_q / sizeof(float4)), g->x, H, q_dim);
+    } else if (g->fast) {
+        LAUNCH(L->o.dtype, matvec_add_fast_kernel, grid_for(g, H), 0, s, L->o.w, g->att, g->x, H, q_dim);
+    } else {
+        LAUNCH(L->o.dtype, matvec_add_kernel, grid_for(g, H), 0, s, L->o.w, g->att, g->x, H, q_dim);
+    }
+
+    LAUNCH(L->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), 1), (size_t)H * sizeof(float), s, g->x, L->mlp_norm,
+           L->router.w, L->mlp_norm, L->router.w, g->eps, g->router_out, H, E);
+    moe_route_select_kernel<<<1, THREADS, 0, s>>>(g->router_out, g->d_sel_ids, g->d_sel_w, E, K, g->renormalize ? 1 : 0);
+
+    const expert_cache_t* ec = &g->ec;
+    const unsigned char* base = ec->layer_base[l];
+    const size_t stride = ec->layer_stride[l];
+    const size_t* off = ec->part_off + 3 * (size_t)l;
+    if (g->fast) {
+        if (dtype_uses_dp4a(L->e_gu) && H % 32 == 0) {
+            const size_t q8_h = q8_1_shared_bytes(H);
+            norm_to_q8_1_global_kernel<<<1, THREADS, 0, s>>>(g->x, L->mlp_norm, H, g->eps, g->d_q8_vec);
+            LAUNCH_DP4A(L->e_gu, experts_in_static_dp4a_kernel, grid_for(g, K * I), q8_h, s, g->d_q8_vec,
+                        (int)(q8_h / sizeof(float4)), base, stride, off[1], g->d_sel_ids, K, g->moe_act, H, I);
+        } else {
+            LAUNCH(L->e_gu, experts_in_static_fast_kernel, grid_for(g, K * I), (size_t)H * sizeof(float), s, g->x, L->mlp_norm, g->eps,
+                   base, stride, off[1], g->d_sel_ids, K, g->moe_act, H, I);
+        }
+        if (dtype_uses_dp4a(L->e_down) && I % 32 == 0) {
+            const size_t q8_i = q8_1_shared_bytes(I);
+            vec_to_q8_1_batch_kernel<<<K, THREADS, 0, s>>>(g->moe_act, I, g->d_q8_act, q8_i);
+            LAUNCH_DP4A(L->e_down, experts_down_static_dp4a_kernel, grid_for(g, (H + 1) / 2), (size_t)K * q8_i, s,
+                        g->d_q8_act, q8_i, base, stride, off[2], g->d_sel_ids, g->d_sel_w, K, g->x, H, I);
+        } else {
+            LAUNCH(L->e_down, experts_down_static_fast_kernel, grid_for(g, H), (size_t)I * sizeof(float), s, g->moe_act, base, stride, off[2],
+                   g->d_sel_ids, g->d_sel_w, K, g->x, H, I);
+        }
+    } else {
+        LAUNCH(L->e_gu, experts_in_static_kernel, grid_for(g, K * I), (size_t)H * sizeof(float), s, g->x, L->mlp_norm, g->eps,
+               base, stride, off[1], g->d_sel_ids, K, g->moe_act, H, I);
+        LAUNCH(L->e_down, experts_down_static_kernel, grid_for(g, H), (size_t)I * sizeof(float), s, g->moe_act, base, stride, off[2],
+               g->d_sel_ids, g->d_sel_w, K, g->x, H, I);
+    }
+}
+
+/* Full static-resident MoE body (embedding + every layer), capturable into g->body. */
+static void enqueue_moe_static_body(const struct vitna_cuda_model* g) {
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden;
+    LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)H, THREADS), 0, s, g->embed.w, g->rows, H, g->x);
+    for (int l = 0; l < g->n_layers; l++) enqueue_moe_static_layer(g, l, 0);
+}
+
 /* g->capture_T rows at once, as g->rows name them: the embedding, every
  * layer and the head, as enqueue_body and enqueue_head run one token, with
  * the kernels for several (vitna_cuda_rows). Rows go in the prompt's
@@ -3461,6 +4614,8 @@ static void free_experts(struct vitna_cuda_model* g) {
     free(c->uses);
     free(c->part_bytes);
     free(c->part_off);
+    free(c->layer_base);
+    free(c->layer_stride);
     free((void*)c->parts);
     if (g->host_router) cudaFreeHost(g->host_router);
     if (g->h_idx) cudaFreeHost(g->h_idx);
@@ -3520,7 +4675,15 @@ void vitna_cuda_test_fast_rows(struct vitna_cuda_model* g, size_t n) {
 
 void vitna_cuda_test_long_from(struct vitna_cuda_model* g, size_t n) {
     if (!g || !long_capable(g)) return;
-    if (n < (size_t)g->long_from) g->long_from = (int)n;
+    if (n < (size_t)g->long_from) {
+        g->long_from = (int)n;
+        if (g->moe && g->body) {
+            cudaSetDevice(g->device);
+            if (g->stream) cudaStreamSynchronize(g->stream);
+            cudaGraphExecDestroy(g->body);
+            g->body = NULL;
+        }
+    }
     g->long_run = 1;
 }
 
@@ -3636,8 +4799,11 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
     ec->n_layers = (int)c->n_layers;
     ec->part_bytes = (size_t*)calloc(c->n_layers * 3, sizeof(size_t));
     ec->part_off = (size_t*)calloc(c->n_layers * 3, sizeof(size_t));
-    if (!ec->part_bytes || !ec->part_off) return fail(err, err_len, "out of memory");
+    ec->layer_base = (unsigned char**)calloc(c->n_layers, sizeof(unsigned char*));
+    ec->layer_stride = (size_t*)calloc(c->n_layers, sizeof(size_t));
+    if (!ec->part_bytes || !ec->part_off || !ec->layer_base || !ec->layer_stride) return fail(err, err_len, "out of memory");
     ec->slot_bytes = 0;
+    size_t total_static_bytes = 0;
     for (size_t l = 0; l < c->n_layers; l++) {
         const vitna_expert_t* x0 = &m->layers[l].experts[0];
         size_t* bytes = ec->part_bytes + 3 * l;
@@ -3649,14 +4815,94 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         off[1] = padded(bytes[0]);
         off[2] = off[1] + padded(bytes[1]);
         const size_t end = off[2] + padded(bytes[2]);
+        ec->layer_stride[l] = end;
+        total_static_bytes += c->n_experts * end;
         if (end > ec->slot_bytes) ec->slot_bytes = end;
     }
     ec->n_places = c->n_layers * c->n_experts;
     const size_t need = 2 * c->n_experts_used; /* a layer's experts, and its guess at the next layer's */
 
+    if (m->gpu_experts_static && m->stream) {
+        return fail(err, err_len, "--gpu-experts-static holds all experts in GPU memory and cannot be combined with --expert-cache");
+    }
+
     size_t free_b = 0, total_b = 0;
     cudaError_t e = cudaMemGetInfo(&free_b, &total_b);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot ask the device what memory it has free", e);
+    const size_t budget_b = expert_cache_bytes ? expert_cache_bytes : (free_b > EXPERT_MARGIN ? free_b - EXPERT_MARGIN : 0);
+
+    if (m->gpu_experts_static && total_static_bytes > budget_b) {
+        return fail(err, err_len,
+                    "--gpu-experts-static needs %.1f MiB for all %zu experts, and only %.1f MiB are available (%.0f MiB of %.0f MiB free)",
+                    (double)total_static_bytes / 1048576.0, ec->n_places, (double)budget_b / 1048576.0,
+                    free_b / 1048576.0, total_b / 1048576.0);
+    }
+
+    /* Static-resident fast path: when all mapped experts fit in VRAM budget
+     * (or explicitly requested via --gpu-experts-static), pre-upload every
+     * expert once into tightly packed per-layer device buffers so decode pays
+     * zero LRU bookkeeping, zero PCIe copies, and zero host syncs. */
+    if (!m->stream && fits_int(ec->n_places) && (m->gpu_experts_static || total_static_bytes <= budget_b)) {
+        e = cudaMalloc((void**)&ec->mem, total_static_bytes);
+        if (e == cudaSuccess) {
+            size_t run_off = 0;
+            for (size_t l = 0; l < c->n_layers; l++) {
+                ec->layer_base[l] = ec->mem + run_off;
+                run_off += c->n_experts * ec->layer_stride[l];
+            }
+            /* Stage through a small reusable pinned host buffer for full PCIe H2D speed
+             * without locking the entire mapped checkpoint with cudaHostRegister. */
+            const size_t stage_cap = ec->slot_bytes > ((size_t)16 << 20) ? ec->slot_bytes : ((size_t)16 << 20);
+            unsigned char* stage = NULL;
+            if (cudaMallocHost((void**)&stage, stage_cap) != cudaSuccess) {
+                cudaGetLastError();
+                stage = NULL;
+            }
+            for (size_t l = 0; e == cudaSuccess && l < c->n_layers; l++) {
+                const size_t stride = ec->layer_stride[l];
+                const size_t* bytes = ec->part_bytes + 3 * l;
+                const size_t* off = ec->part_off + 3 * l;
+                if (stage && stride <= stage_cap) {
+                    const size_t per_batch = stage_cap / stride;
+                    for (size_t x0 = 0; e == cudaSuccess && x0 < c->n_experts; x0 += per_batch) {
+                        const size_t cnt = c->n_experts - x0 < per_batch ? c->n_experts - x0 : per_batch;
+                        for (size_t j = 0; j < cnt; j++) {
+                            const vitna_expert_t* ex = &m->layers[l].experts[x0 + j];
+                            unsigned char* dst = stage + j * stride;
+                            memcpy(dst + off[0], ex->gate.data, bytes[0]);
+                            memcpy(dst + off[1], ex->up.data, bytes[1]);
+                            memcpy(dst + off[2], ex->down.data, bytes[2]);
+                        }
+                        e = cudaMemcpy(ec->layer_base[l] + x0 * stride, stage, cnt * stride, cudaMemcpyHostToDevice);
+                    }
+                } else {
+                    for (size_t x = 0; e == cudaSuccess && x < c->n_experts; x++) {
+                        const vitna_expert_t* ex = &m->layers[l].experts[x];
+                        unsigned char* dst = ec->layer_base[l] + x * stride;
+                        e = cudaMemcpy(dst + off[0], ex->gate.data, bytes[0], cudaMemcpyHostToDevice);
+                        if (e == cudaSuccess) e = cudaMemcpy(dst + off[1], ex->up.data, bytes[1], cudaMemcpyHostToDevice);
+                        if (e == cudaSuccess) e = cudaMemcpy(dst + off[2], ex->down.data, bytes[2], cudaMemcpyHostToDevice);
+                    }
+                }
+            }
+            if (stage) cudaFreeHost(stage);
+            if (e == cudaSuccess) e = cudaDeviceSynchronize();
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "uploading static-resident experts to the GPU failed", e);
+            ec->static_resident = true;
+            ec->static_bytes = total_static_bytes;
+            ec->n_slots = (int)ec->n_places;
+            ec->pinned = true;
+            return true;
+        }
+        ec->mem = NULL;
+        cudaGetLastError();
+        if (m->gpu_experts_static) {
+            return fail(err, err_len,
+                        "--gpu-experts-static could not allocate %.1f MiB for all %zu experts (%.0f MiB of %.0f MiB free, %s)",
+                        (double)total_static_bytes / 1048576.0, ec->n_places, free_b / 1048576.0, total_b / 1048576.0, cudaGetErrorName(e));
+        }
+    }
+
     size_t slots = expert_cache_bytes ? expert_cache_bytes / ec->slot_bytes
                                       : (free_b > EXPERT_MARGIN ? (free_b - EXPERT_MARGIN) / ec->slot_bytes : 0);
     if (slots > ec->n_places) slots = ec->n_places; /* a slot for every expert holds them all */
@@ -3799,6 +5045,7 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
     g->moe = c->n_experts > 0;
     g->qk_norm = c->qk_norm;
     g->qk_head_norm = c->qk_norm_per_head;
+    g->renormalize = c->renormalize;
     g->n_experts = (int)c->n_experts;
     g->n_used = (int)c->n_experts_used;
     /* A mixture of experts runs a token at a time, its prompts too. */
@@ -3881,7 +5128,8 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
     }
     if (g->moe) {
         total += padded(kv_dim * sizeof(float)) + padded(2 * c->n_experts * sizeof(float)) +
-                 padded(c->n_experts_used * c->intermediate * sizeof(float));
+                 padded(c->n_experts_used * c->intermediate * sizeof(float)) +
+                 padded(EXPERTS_MAX * sizeof(int32_t)) + padded(EXPERTS_MAX * sizeof(float));
         /* A pass of rows. */
         total += padded(MOE_ROWS * sizeof(row_t)) + 5 * padded((size_t)MOE_ROWS * c->hidden * sizeof(float)) +
                  2 * padded((size_t)MOE_ROWS * q_dim * sizeof(float)) + padded((size_t)MOE_ROWS * kv_dim * sizeof(float)) +
@@ -3890,8 +5138,11 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
                  padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
         if (g->fast) {
             const size_t er = (size_t)MOE_ROWS * c->n_experts_used;
+            const size_t q8_vec_n = c->hidden > q_dim ? c->hidden : q_dim;
             total += padded((size_t)MOE_ROWS * kv_dim * sizeof(float)) + padded(er * c->intermediate * sizeof(float)) +
-                     padded(er * c->hidden * sizeof(float)) + padded(er * sizeof(int32_t));
+                     padded(er * c->hidden * sizeof(float)) + padded(er * sizeof(int32_t)) +
+                     padded(q8_1_shared_bytes((int)q8_vec_n)) +
+                     padded(c->n_experts_used * q8_1_shared_bytes((int)c->intermediate));
         }
     }
     total += padded(matrix_bytes(&m->embed));
@@ -4054,6 +5305,8 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
             g->k_raw = (float*)carve(&cv, kv_dim * sizeof(float));
             g->router_out = (float*)carve(&cv, 2 * c->n_experts * sizeof(float));
             g->moe_act = (float*)carve(&cv, c->n_experts_used * c->intermediate * sizeof(float));
+            g->d_sel_ids = (int32_t*)carve(&cv, EXPERTS_MAX * sizeof(int32_t));
+            g->d_sel_w = (float*)carve(&cv, EXPERTS_MAX * sizeof(float));
             g->r_rows = (row_t*)carve(&cv, MOE_ROWS * sizeof(row_t));
             g->r_x = (float*)carve(&cv, (size_t)MOE_ROWS * c->hidden * sizeof(float));
             g->r_xn = (float*)carve(&cv, (size_t)MOE_ROWS * c->hidden * sizeof(float));
@@ -4070,10 +5323,13 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
             g->r_w = (float*)carve(&cv, (size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
             if (g->fast) {
                 const size_t er = (size_t)MOE_ROWS * c->n_experts_used;
+                const size_t q8_vec_n = c->hidden > q_dim ? c->hidden : q_dim;
                 g->r_vraw = (float*)carve(&cv, (size_t)MOE_ROWS * kv_dim * sizeof(float));
                 g->r_tact = (float*)carve(&cv, er * c->intermediate * sizeof(float));
                 g->r_tout = (float*)carve(&cv, er * c->hidden * sizeof(float));
                 g->r_slots = (int32_t*)carve(&cv, er * sizeof(int32_t));
+                g->d_q8_vec = (unsigned char*)carve(&cv, q8_1_shared_bytes((int)q8_vec_n));
+                g->d_q8_act = (unsigned char*)carve(&cv, c->n_experts_used * q8_1_shared_bytes((int)c->intermediate));
             }
         }
         /* A position is always written before it is read; zeros make a mistake there repeatable. */
@@ -4763,6 +6019,31 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
     }
     cudaError_t e = cudaSetDevice(g->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+    if (c->static_resident) {
+        experts_t ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.k = (int)k;
+        const size_t* off = c->part_off + 3 * layer;
+        const unsigned char* lbase = c->layer_base[layer];
+        const size_t stride = c->layer_stride[layer];
+        for (size_t i = 0; i < k; i++) {
+            const unsigned char* base = lbase + (size_t)ids[i] * stride;
+            ex.gate[i] = base + off[0];
+            ex.up[i] = base + off[1];
+            ex.down[i] = base + off[2];
+            ex.weight[i] = weights[i];
+        }
+        c->acquired += (uint64_t)k;
+        c->hits += (uint64_t)k;
+        const dlayer_t* L = &g->layers[layer];
+        LAUNCH(L->e_gu, experts_in_kernel, grid_for(g, (int)k * g->intermediate), (size_t)g->hidden * sizeof(float), g->stream, g->x,
+               L->mlp_norm, g->eps, ex, g->moe_act, g->hidden, g->intermediate);
+        LAUNCH(L->e_down, experts_down_kernel, grid_for(g, g->hidden), k * (size_t)g->intermediate * sizeof(float), g->stream, g->moe_act, ex,
+               g->x, g->hidden, g->intermediate);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "the experts could not be run on the device", e);
+        return true;
+    }
     if (c->stream) settle(c);
     if (g->cpu) return moe_experts_split(g, layer, ids, weights, k, guess, err, err_len);
 
@@ -4926,6 +6207,65 @@ bool vitna_cuda_moe_head(struct vitna_cuda_model* g, float* logits, char* err, s
     return true;
 }
 
+bool vitna_cuda_moe_static_resident(const struct vitna_cuda_model* g) {
+    return g && g->moe && g->ec.static_resident;
+}
+
+bool vitna_cuda_moe_step_static(struct vitna_cuda_model* g, size_t seq, int32_t token, size_t pos, float* logits, char* err, size_t err_len) {
+    if (!g || !g->moe || !g->ec.static_resident) {
+        return fail(err, err_len, "static-resident MoE step requires all experts resident on the GPU");
+    }
+    cudaError_t e = cudaSetDevice(g->device);
+    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+
+    const cudaStream_t s = g->stream;
+    const bool use_graph = g->kv_layers == g->n_layers && pos + 1 <= (size_t)attention_reach(g);
+    if (use_graph) {
+        if (!g->body) {
+            e = capture(g, enqueue_moe_static_body, &g->body);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE forward pass failed", e);
+        }
+        if (logits && !g->head) {
+            e = capture(g, enqueue_moe_static_head, &g->head);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE head failed", e);
+        }
+        set_row_kernel<<<1, 1, 0, s>>>(g->rows, token, (int)pos, (int)seq);
+        e = cudaGetLastError();
+        if (e == cudaSuccess) e = cudaGraphLaunch(g->body, s);
+        if (e == cudaSuccess && logits) e = cudaGraphLaunch(g->head, s);
+    } else {
+        set_row_kernel<<<1, 1, 0, s>>>(g->rows, token, (int)pos, (int)seq);
+        LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)g->hidden, THREADS), 0, s, g->embed.w, g->rows, g->hidden, g->x);
+        e = cudaGetLastError();
+        const row_t row = { token, (int32_t)pos, (int32_t)seq };
+        for (int l = 0; e == cudaSuccess && l < g->n_layers; l++) {
+            e = stage_kv(g, l, &row, 1, true);
+            if (e != cudaSuccess) break;
+            enqueue_moe_static_layer(g, l, (int)pos + 1);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) break;
+            e = stage_kv(g, l, &row, 1, false);
+        }
+        if (e == cudaSuccess && logits) {
+            enqueue_moe_static_head(g);
+            e = cudaGetLastError();
+        }
+    }
+
+    const uint64_t step_experts = (uint64_t)g->n_layers * (uint64_t)g->n_used;
+    g->ec.acquired += step_experts;
+    g->ec.hits += step_experts;
+
+    if (e == cudaSuccess && logits) {
+        const size_t bytes = (size_t)g->vocab * sizeof(float);
+        e = cudaMemcpyAsync(g->host_logits, g->logits, bytes, cudaMemcpyDeviceToHost, s);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+        if (e == cudaSuccess) memcpy(logits, g->host_logits, bytes);
+    }
+    if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
+    return true;
+}
+
 const char* vitna_cuda_moe_report(const struct vitna_cuda_model* g, char* buf, size_t len) {
     if (len == 0) return buf;
     buf[0] = '\0';
@@ -4938,11 +6278,14 @@ const char* vitna_cuda_moe_report(const struct vitna_cuda_model* g, char* buf, s
                               g->n_layers, g->n_layers - g->kv_layers, host / 1048576.0);
         if (lead >= len) return buf;
     }
+    const double cache_mib = c->static_resident ? (double)c->static_bytes / 1048576.0
+                                                : (double)c->n_slots * (double)c->slot_bytes / 1048576.0;
+    const char* residency = c->static_resident ? "static-resident" : (c->pinned ? "page-locked" : "pageable");
     snprintf(buf + lead, len - lead,
              "experts on the GPU: %d slots, %.0f MiB, copied from %s, %s. %llu acquired: %llu already on the GPU, %llu still being copied "
              "for a guess, %llu copied when asked for. %llu copied for a guess, %llu of those used. %.1f MiB copied in %llu copies",
-             c->n_slots, (double)c->n_slots * (double)c->slot_bytes / 1048576.0, c->stream ? "the expert cache in memory" : "the mapped checkpoint",
-             c->pinned ? "page-locked" : "pageable", (unsigned long long)c->acquired, (unsigned long long)c->hits,
+             c->n_slots, cache_mib, c->stream ? "the expert cache in memory" : "the mapped checkpoint",
+             residency, (unsigned long long)c->acquired, (unsigned long long)c->hits,
              (unsigned long long)c->in_flight, (unsigned long long)c->misses, (unsigned long long)c->prefetched,
              (unsigned long long)c->prefetch_used, (double)c->bytes_copied / 1048576.0, (unsigned long long)c->copies);
     if (g->cpu) {
@@ -5183,6 +6526,58 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
     /* The experts wanted, in order of expert, each counted once for each row
      * that wants it, as steps would count it. */
     size_t n_want = 0;
+    if (c->static_resident) {
+        for (size_t x = 0; x < E; x++) {
+            if (!g->e_count[x]) continue;
+            g->e_list[n_want++] = (int32_t)x;
+        }
+        c->acquired += (uint64_t)(n * k);
+        c->hits += (uint64_t)(n * k);
+        const dlayer_t* L = &g->layers[layer];
+        const unsigned char* lbase = c->layer_base[layer];
+        const size_t stride = c->layer_stride[layer];
+        const size_t* part = c->part_off + 3 * layer;
+        if (fast) {
+            for (size_t b0 = 0; b0 < n_want; b0 += TC_JOBS) {
+                const size_t b1 = b0 + TC_JOBS < n_want ? b0 + TC_JOBS : n_want;
+                tc_jobs_t gu, dn;
+                int most = 0;
+                for (size_t i = b0; i < b1; i++) {
+                    const int32_t x = g->e_list[i];
+                    const unsigned char* base = lbase + (size_t)x * stride;
+                    const size_t j = i - b0;
+                    gu.w[j] = base + part[0];
+                    gu.w2[j] = base + part[1];
+                    dn.w[j] = base + part[2];
+                    dn.w2[j] = nullptr;
+                    gu.off[j] = dn.off[j] = g->e_at[x];
+                    gu.cnt[j] = dn.cnt[j] = g->e_count[x];
+                    if (g->e_count[x] > most) most = g->e_count[x];
+                }
+                const unsigned int nj = (unsigned int)(b1 - b0), mt = blocks_for((size_t)most, TC_BM);
+                LAUNCH(L->e_gu, tc_experts_gu_kernel, dim3(blocks_for((size_t)I, TC_BN), mt, nj), 0, s, g->r_xn, g->r_idx, gu, g->r_tact, H, I);
+                LAUNCH(L->e_down, tc_experts_down_kernel, dim3(blocks_for((size_t)H, TC_BN), mt, nj), 0, s, g->r_tact, dn, g->r_tout, H, I);
+            }
+            experts_reduce_kernel<<<dim3(blocks_for((size_t)H, THREADS), (unsigned int)n), THREADS, 0, s>>>(g->r_tout, g->r_w, g->r_slots, (int)k,
+                                                                                                           g->r_x, H);
+        } else {
+            for (size_t i = 0; i < n_want; i++) {
+                const int32_t x = g->e_list[i];
+                const unsigned char* base = lbase + (size_t)x * stride;
+                const int cnt = g->e_count[x], off = g->e_at[x];
+                gather_rows_kernel<<<dim3(blocks_for((size_t)H / 4, THREADS), cnt), THREADS, 0, s>>>(g->r_xn, g->r_idx + off, H, g->r_xg);
+                LAUNCH(L->e_gu, experts_in_rows_kernel, dim3(grid_for(g, I / 2), blocks_for((size_t)cnt, MULTI_MAX)), 0, s, g->r_xg, base + part[0],
+                       base + part[1], g->r_act, H, I, cnt);
+                LAUNCH(L->e_down, experts_down_rows_kernel, dim3(grid_for(g, H), blocks_for((size_t)cnt, MULTI_MAX)), 0, s, g->r_act,
+                       base + part[2], g->r_idx + off, g->r_w + off, g->r_proj, H, I, cnt);
+            }
+            add_rows_kernel<<<blocks_for(n * (size_t)H, THREADS), THREADS, 0, s>>>(g->r_x, g->r_proj, n * (size_t)H);
+        }
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "the rows' experts could not be run on the device", e);
+        return true;
+    }
+
     for (size_t x = 0; x < E; x++) {
         if (!g->e_count[x]) continue;
         g->e_list[n_want++] = (int32_t)x;

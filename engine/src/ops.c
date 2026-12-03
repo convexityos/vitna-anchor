@@ -270,6 +270,125 @@ void vitna_matvec(const void* w, vitna_dtype_t dtype, const float* x, float* y, 
     vitna_matvec_scalar(w, dtype, x, y, rows, cols);
 }
 
+/* Fewest weight elements worth waking worker threads for. Below this, running
+ * inline on the caller avoids thread wakeup latency. */
+#define MATVEC_MT_MIN_WORK ((size_t)16384)
+#define MATVEC_MULTI_MAX 4
+
+typedef struct {
+    const void* w;
+    vitna_dtype_t dtype;
+    const float* x;
+    float* y;
+    size_t rows;
+    size_t cols;
+    size_t row_bytes;
+    size_t chunk;
+} matvec_job_t;
+
+static void matvec_pool_task(void* arg, size_t task, size_t worker) {
+    (void)worker;
+    const matvec_job_t* j = (const matvec_job_t*)arg;
+    const size_t r0 = task * j->chunk;
+    const size_t r1 = r0 + j->chunk < j->rows ? r0 + j->chunk : j->rows;
+    const uint8_t* w_slice = (const uint8_t*)j->w + r0 * j->row_bytes;
+    vitna_matvec(w_slice, j->dtype, j->x, j->y + r0, r1 - r0, j->cols);
+}
+
+static size_t matvec_chunk_size(size_t rows, size_t threads) {
+    const size_t target = threads * 4;
+    size_t chunk = (rows + target - 1) / target;
+    if (chunk < 16 && rows >= threads * 16) chunk = 16;
+    if (chunk == 0) chunk = 1;
+    return chunk;
+}
+
+void vitna_matvec_pool(vitna_pool_t* pool, const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols) {
+    const size_t threads = vitna_pool_threads(pool);
+    if (!pool || threads <= 1 || rows <= 1 || rows * cols < MATVEC_MT_MIN_WORK) {
+        vitna_matvec(w, dtype, x, y, rows, cols);
+        return;
+    }
+    /* Prime lazy SIMD dispatch flags on the caller before worker threads run. */
+    (void)simd_path();
+    if (vitna_dtype_is_block(dtype)) vitna_dequant(NULL, dtype, NULL, 0);
+    const size_t chunk = matvec_chunk_size(rows, threads);
+    const size_t tasks = (rows + chunk - 1) / chunk;
+    if (tasks <= 1) {
+        vitna_matvec(w, dtype, x, y, rows, cols);
+        return;
+    }
+    matvec_job_t job;
+    job.w = w;
+    job.dtype = dtype;
+    job.x = x;
+    job.y = y;
+    job.rows = rows;
+    job.cols = cols;
+    job.row_bytes = (size_t)vitna_row_bytes(dtype, cols);
+    job.chunk = chunk;
+    vitna_pool_run(pool, tasks, matvec_pool_task, &job);
+}
+
+typedef struct {
+    const vitna_matvec_out_t* outs;
+    size_t n_out;
+    const float* x;
+    size_t cols;
+    size_t row_bytes[MATVEC_MULTI_MAX];
+    size_t task_base[MATVEC_MULTI_MAX + 1];
+    size_t chunk;
+} matvec_multi_job_t;
+
+static void matvec_multi_task(void* arg, size_t task, size_t worker) {
+    (void)worker;
+    const matvec_multi_job_t* j = (const matvec_multi_job_t*)arg;
+    size_t m = 0;
+    while (m + 1 < j->n_out && task >= j->task_base[m + 1]) m++;
+    const size_t local = task - j->task_base[m];
+    const vitna_matvec_out_t* o = &j->outs[m];
+    const size_t r0 = local * j->chunk;
+    const size_t r1 = r0 + j->chunk < o->rows ? r0 + j->chunk : o->rows;
+    const uint8_t* w_slice = (const uint8_t*)o->w + r0 * j->row_bytes[m];
+    vitna_matvec(w_slice, o->dtype, j->x, o->y + r0, r1 - r0, j->cols);
+}
+
+void vitna_matvec_multi_pool(vitna_pool_t* pool, const vitna_matvec_out_t* outs, size_t n_out, const float* x, size_t cols) {
+    if (n_out == 0) return;
+    if (n_out == 1) {
+        vitna_matvec_pool(pool, outs[0].w, outs[0].dtype, x, outs[0].y, outs[0].rows, cols);
+        return;
+    }
+    const size_t threads = vitna_pool_threads(pool);
+    size_t total_rows = 0;
+    for (size_t m = 0; m < n_out; m++) total_rows += outs[m].rows;
+    if (!pool || threads <= 1 || total_rows <= 1 || total_rows * cols < MATVEC_MT_MIN_WORK || n_out > MATVEC_MULTI_MAX) {
+        for (size_t m = 0; m < n_out; m++) {
+            vitna_matvec_pool(pool, outs[m].w, outs[m].dtype, x, outs[m].y, outs[m].rows, cols);
+        }
+        return;
+    }
+    (void)simd_path();
+    bool any_block = false;
+    for (size_t m = 0; m < n_out; m++) any_block = any_block || vitna_dtype_is_block(outs[m].dtype);
+    if (any_block) vitna_dequant(NULL, VITNA_DTYPE_Q8_0, NULL, 0);
+
+    matvec_multi_job_t job;
+    job.outs = outs;
+    job.n_out = n_out;
+    job.x = x;
+    job.cols = cols;
+    job.chunk = matvec_chunk_size(total_rows, threads);
+    size_t total_tasks = 0;
+    for (size_t m = 0; m < n_out; m++) {
+        job.row_bytes[m] = (size_t)vitna_row_bytes(outs[m].dtype, cols);
+        job.task_base[m] = total_tasks;
+        total_tasks += outs[m].rows ? (outs[m].rows + job.chunk - 1) / job.chunk : 0;
+    }
+    job.task_base[n_out] = total_tasks;
+    vitna_pool_run(pool, total_tasks, matvec_multi_task, &job);
+}
+
 void vitna_rope_half(float* v, size_t head_dim, const float* cos_t, const float* sin_t) {
     size_t half = head_dim / 2;
     for (size_t j = 0; j < half; j++) {

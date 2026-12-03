@@ -91,6 +91,10 @@ size_t vitna_pool_threads(const vitna_pool_t* p) {
 
 void vitna_pool_run(vitna_pool_t* p, size_t n, vitna_pool_task_t task, void* arg) {
     if (n == 0) return;
+    if (!p || p->n_started == 0 || n == 1) {
+        for (size_t i = 0; i < n; i++) task(arg, i, 0);
+        return;
+    }
     vitna_mutex_lock(&p->lock);
     p->task = task;
     p->arg = arg;
@@ -98,7 +102,7 @@ void vitna_pool_run(vitna_pool_t* p, size_t n, vitna_pool_task_t task, void* arg
     p->next = 0;
     p->finished = 0;
     p->job++;
-    if (p->n_started) vitna_cond_broadcast(&p->start);
+    vitna_cond_broadcast(&p->start);
     work(p, 0);
     while (p->finished < p->n) vitna_cond_wait(&p->done, &p->lock);
     vitna_mutex_unlock(&p->lock);

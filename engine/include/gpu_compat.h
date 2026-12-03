@@ -105,6 +105,14 @@ __device__ __forceinline__ float vitna_half_bits_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));
 }
 
+__device__ __forceinline__ int vitna_dp4a(int a, int b, int c) {
+    const signed char a0 = (signed char)(a & 0xff), a1 = (signed char)((a >> 8) & 0xff);
+    const signed char a2 = (signed char)((a >> 16) & 0xff), a3 = (signed char)((a >> 24) & 0xff);
+    const signed char b0 = (signed char)(b & 0xff), b1 = (signed char)((b >> 8) & 0xff);
+    const signed char b2 = (signed char)((b >> 16) & 0xff), b3 = (signed char)((b >> 24) & 0xff);
+    return c + (int)a0 * (int)b0 + (int)a1 * (int)b1 + (int)a2 * (int)b2 + (int)a3 * (int)b3;
+}
+
 #else /* NVIDIA CUDA */
 
 #include <cuda_fp16.h>
@@ -123,6 +131,18 @@ __device__ __forceinline__ float vitna_half_bits_to_float(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
+}
+
+__device__ __forceinline__ int vitna_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    const signed char a0 = (signed char)(a & 0xff), a1 = (signed char)((a >> 8) & 0xff);
+    const signed char a2 = (signed char)((a >> 16) & 0xff), a3 = (signed char)((a >> 24) & 0xff);
+    const signed char b0 = (signed char)(b & 0xff), b1 = (signed char)((b >> 8) & 0xff);
+    const signed char b2 = (signed char)((b >> 16) & 0xff), b3 = (signed char)((b >> 24) & 0xff);
+    return c + (int)a0 * (int)b0 + (int)a1 * (int)b1 + (int)a2 * (int)b2 + (int)a3 * (int)b3;
+#endif
 }
 
 #endif /* VITNA_HIP */

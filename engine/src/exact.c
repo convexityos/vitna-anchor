@@ -64,3 +64,32 @@ void vitna_silu_mul_exact(const float* g, const float* u, float* out, size_t n) 
         out[i] = s * u[i];
     }
 }
+
+void vitna_route_softmax_exact(const float* logits, size_t n, const int32_t* order, size_t k, bool renormalize, float* weights) {
+    float mx = logits[0];
+    for (size_t e = 1; e < n; e++) if (logits[e] > mx) mx = logits[e];
+    float sum = 0.0f;
+    for (size_t e = 0; e < n; e++) {
+        const float diff = logits[e] - mx;
+        const float ex = vitna_exp_exact(diff);
+        sum = sum + ex;
+    }
+    for (size_t i = 0; i < k; i++) {
+        const float diff = logits[order[i]] - mx;
+        const float ex = vitna_exp_exact(diff);
+        weights[i] = ex / sum;
+    }
+    if (renormalize) {
+        float share[64];
+        for (size_t i = 0; i < k; i++) share[i] = weights[i];
+        for (size_t i = 1; i < k; i++) {
+            const float s = share[i];
+            size_t j = i;
+            for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
+            share[j] = s;
+        }
+        float total = 0.0f;
+        for (size_t i = 0; i < k; i++) total = total + share[i];
+        for (size_t i = 0; i < k; i++) weights[i] = weights[i] / total;
+    }
+}

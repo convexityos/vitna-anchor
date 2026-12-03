@@ -4,11 +4,14 @@
  */
 
 #include "model.h"
+#include "compat.h"
+#include "exact.h"
 #include "expert_stream.h"
 #include "gguf.h"
 #include "json.h"
 #include "kernels.h"
 #include "ops.h"
+#include "pool.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +22,60 @@
 #endif
 
 #define NO_CUDA "this engine was built without CUDA, so it cannot use a GPU. Build it with the CUDA path: make VITNA_CUDA=1, or cmake -DVITNA_CUDA=ON"
+
+static size_t cpu_default_threads(void) {
+#if defined(VITNA_OS_WINDOWS)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    size_t n = si.dwNumberOfProcessors ? (size_t)si.dwNumberOfProcessors : 1;
+#else
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t n = cpus > 0 ? (size_t)cpus : 1;
+#endif
+    /* Memory-bandwidth-bound CPU decode peaks near physical core count on
+     * desktop SMT CPUs; cap at 32 by default (--threads overrides explicitly). */
+    if (n > 8) n = (n + 1) / 2;
+    if (n > 32) n = 32;
+    return n ? n : 1;
+}
+
+static void free_cpu_pool(vitna_llama_t* m) {
+    vitna_pool_free(m->cpu_pool);
+    m->cpu_pool = NULL;
+    free(m->moe_gate_buf);
+    m->moe_gate_buf = NULL;
+    free(m->moe_out_buf);
+    m->moe_out_buf = NULL;
+    free(m->scores_pool);
+    m->scores_pool = NULL;
+}
+
+static bool init_cpu_pool(vitna_llama_t* m, size_t threads, char* err, size_t err_len) {
+    free_cpu_pool(m);
+    if (threads <= 1) return true;
+    const vitna_llama_config_t* c = &m->cfg;
+    m->cpu_pool = vitna_pool_create(threads);
+    if (!m->cpu_pool) {
+        if (err && err_len > 0) snprintf(err, err_len, "cannot start %zu CPU threads", threads);
+        return false;
+    }
+    m->scores_pool = (float*)malloc(threads * m->ctx * sizeof(float));
+    if (!m->scores_pool) {
+        free_cpu_pool(m);
+        if (err && err_len > 0) snprintf(err, err_len, "out of memory for CPU attention scratch");
+        return false;
+    }
+    if (c->n_experts) {
+        m->moe_gate_buf = (float*)malloc(c->n_experts_used * c->intermediate * sizeof(float));
+        m->moe_out_buf = (float*)malloc(c->n_experts_used * c->hidden * sizeof(float));
+        if (!m->moe_gate_buf || !m->moe_out_buf) {
+            free_cpu_pool(m);
+            if (err && err_len > 0) snprintf(err, err_len, "out of memory for CPU expert scratch");
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool fail(char* err, size_t err_len, const char* fmt, const char* a, const char* b) {
     if (err && err_len > 0) snprintf(err, err_len, fmt, a ? a : "", b ? b : "");
@@ -300,6 +357,7 @@ bool vitna_llama_load_ex(vitna_llama_t* m, const char* dir, const char* weights,
                          size_t err_len) {
     memset(m, 0, sizeof(*m));
     m->gpu_kv_layers = -1;
+    m->cpu_threads = cpu_default_threads();
     if (!read_config(&m->cfg, dir, err, err_len)) return false;
     const vitna_llama_config_t* c = &m->cfg;
     if (!open_checkpoint(m, dir, weights, err, err_len)) {
@@ -438,6 +496,7 @@ void vitna_llama_free(vitna_llama_t* m) {
     free(m->v_cache);
     free(m->x); free(m->xn); free(m->q); free(m->k); free(m->v); free(m->att);
     free(m->proj); free(m->gate); free(m->up); free(m->scores); free(m->cos_t); free(m->sin_t);
+    free_cpu_pool(m);
 #if defined(VITNA_CUDA)
     vitna_cuda_free(m->cuda);
 #endif
@@ -466,6 +525,31 @@ void vitna_llama_reset(vitna_llama_t* m) {
 
 void vitna_llama_truncate(vitna_llama_t* m, size_t seq, size_t n) {
     if (seq < m->seqs && n < m->past[seq]) m->past[seq] = n;
+}
+
+bool vitna_llama_set_threads(vitna_llama_t* m, size_t threads, char* err, size_t err_len) {
+    if (!m) return fail(err, err_len, "no model%s%s", NULL, NULL);
+    size_t want = threads ? threads : cpu_default_threads();
+    if (want > 256) want = 256;
+    m->cpu_threads = want;
+    if (m->cuda) {
+        free_cpu_pool(m);
+        return true;
+    }
+    return init_cpu_pool(m, want, err, err_len);
+}
+
+size_t vitna_llama_threads(const vitna_llama_t* m) {
+    if (!m) return 0;
+    return m->cpu_threads ? m->cpu_threads : 1;
+}
+
+bool vitna_llama_gpu_experts_static(const vitna_llama_t* m) {
+#if defined(VITNA_CUDA)
+    if (m && m->cuda) return vitna_cuda_moe_static_resident(m->cuda);
+#endif
+    (void)m;
+    return false;
 }
 
 void vitna_llama_fail_step_once(vitna_llama_t* m, size_t pos, bool lose_device) {
@@ -644,7 +728,7 @@ static void prefetch_layer(vitna_llama_t* m, size_t layer) {
     const vitna_llama_layer_t* L = &m->layers[layer];
     const size_t K = c->n_experts_used;
     vitna_rmsnorm(m->x, L->mlp_norm, m->pred_xn, c->hidden, c->rms_eps);
-    vitna_matvec(L->router.data, L->router.dtype, m->pred_xn, m->pred_logits, L->router.rows, L->router.cols);
+    vitna_matvec_pool(m->cpu_pool, L->router.data, L->router.dtype, m->pred_xn, m->pred_logits, L->router.rows, L->router.cols);
     top_k(m->pred_logits, c->n_experts, K, m->predicted);
     m->predicted_layer = (int64_t)layer;
     uint32_t places[VITNA_EXPERTS_USED_MAX];
@@ -680,25 +764,29 @@ static void route(vitna_llama_t* m, size_t l, size_t pos, const float* logits, i
         for (; j > 0 && order[j - 1] > e; j--) order[j] = order[j - 1];
         order[j] = e;
     }
-    float max = logits[0];
-    for (size_t e = 1; e < E; e++) if (logits[e] > max) max = logits[e];
-    float sum = 0.0f;
-    for (size_t e = 0; e < E; e++) sum += expf(logits[e] - max);
-    for (size_t k = 0; k < K; k++) weights[k] = expf(logits[order[k]] - max) / sum;
-    if (c->renormalize) {
-        /* The shares of the experts used, added largest first, as torch.topk
-         * orders the weights that Qwen3MoeSparseMoeBlock sums. */
-        float share[VITNA_EXPERTS_USED_MAX];
-        memcpy(share, weights, K * sizeof(float));
-        for (size_t i = 1; i < K; i++) {
-            const float s = share[i];
-            size_t j = i;
-            for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
-            share[j] = s;
+    if (m->cuda) {
+        vitna_route_softmax_exact(logits, E, order, K, c->renormalize, weights);
+    } else {
+        float max = logits[0];
+        for (size_t e = 1; e < E; e++) if (logits[e] > max) max = logits[e];
+        float sum = 0.0f;
+        for (size_t e = 0; e < E; e++) sum += expf(logits[e] - max);
+        for (size_t k = 0; k < K; k++) weights[k] = expf(logits[order[k]] - max) / sum;
+        if (c->renormalize) {
+            /* The shares of the experts used, added largest first, as torch.topk
+             * orders the weights that Qwen3MoeSparseMoeBlock sums. */
+            float share[VITNA_EXPERTS_USED_MAX];
+            memcpy(share, weights, K * sizeof(float));
+            for (size_t i = 1; i < K; i++) {
+                const float s = share[i];
+                size_t j = i;
+                for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
+                share[j] = s;
+            }
+            float total = 0.0f;
+            for (size_t k = 0; k < K; k++) total += share[k];
+            for (size_t k = 0; k < K; k++) weights[k] /= total;
         }
-        float total = 0.0f;
-        for (size_t k = 0; k < K; k++) total += share[k];
-        for (size_t k = 0; k < K; k++) weights[k] /= total;
     }
 }
 
@@ -713,6 +801,51 @@ static void count_lookahead(vitna_llama_t* m, size_t l, const int32_t* chosen) {
     m->predicted_total += K;
 }
 
+#define MOE_CPU_ROW_CHUNK 64
+
+typedef struct {
+    const void* gate[VITNA_EXPERTS_USED_MAX];
+    const void* up[VITNA_EXPERTS_USED_MAX];
+    const void* down[VITNA_EXPERTS_USED_MAX];
+    vitna_dtype_t gate_dt[VITNA_EXPERTS_USED_MAX];
+    vitna_dtype_t up_dt[VITNA_EXPERTS_USED_MAX];
+    vitna_dtype_t down_dt[VITNA_EXPERTS_USED_MAX];
+    size_t gate_rb[VITNA_EXPERTS_USED_MAX];
+    size_t up_rb[VITNA_EXPERTS_USED_MAX];
+    size_t down_rb[VITNA_EXPERTS_USED_MAX];
+    const float* xn;
+    float* gate_buf;
+    float* out_buf;
+    size_t hidden;
+    size_t intermediate;
+    size_t per;
+} moe_cpu_job_t;
+
+static void moe_cpu_gu_task(void* arg, size_t task, size_t worker) {
+    (void)worker;
+    const moe_cpu_job_t* j = (const moe_cpu_job_t*)arg;
+    const size_t k = task / j->per;
+    const size_t r0 = (task % j->per) * MOE_CPU_ROW_CHUNK;
+    const size_t r1 = r0 + MOE_CPU_ROW_CHUNK < j->intermediate ? r0 + MOE_CPU_ROW_CHUNK : j->intermediate;
+    const size_t rows = r1 - r0;
+    float* g = j->gate_buf + k * j->intermediate + r0;
+    float u[MOE_CPU_ROW_CHUNK];
+    vitna_matvec((const uint8_t*)j->gate[k] + r0 * j->gate_rb[k], j->gate_dt[k], j->xn, g, rows, j->hidden);
+    vitna_matvec((const uint8_t*)j->up[k] + r0 * j->up_rb[k], j->up_dt[k], j->xn, u, rows, j->hidden);
+    vitna_silu_mul(g, u, g, rows);
+}
+
+static void moe_cpu_down_task(void* arg, size_t task, size_t worker) {
+    (void)worker;
+    const moe_cpu_job_t* j = (const moe_cpu_job_t*)arg;
+    const size_t k = task / j->per;
+    const size_t r0 = (task % j->per) * MOE_CPU_ROW_CHUNK;
+    const size_t r1 = r0 + MOE_CPU_ROW_CHUNK < j->hidden ? r0 + MOE_CPU_ROW_CHUNK : j->hidden;
+    const size_t rows = r1 - r0;
+    vitna_matvec((const uint8_t*)j->down[k] + r0 * j->down_rb[k], j->down_dt[k], j->gate_buf + k * j->intermediate,
+                 j->out_buf + k * j->hidden + r0, rows, j->intermediate);
+}
+
 /* Layer l's mixture of experts for the token at pos: m->xn in, m->proj out.
  * This is transformers' OlmoeSparseMoeBlock with its eager experts: the
  * router's logits over every expert, routed as route() says, and the
@@ -722,9 +855,9 @@ static void count_lookahead(vitna_llama_t* m, size_t l, const int32_t* chosen) {
  * runs on the bytes read from the drive; false if a read fails. */
 static bool mixture_of_experts(vitna_llama_t* m, const vitna_llama_layer_t* L, size_t l, size_t pos) {
     const vitna_llama_config_t* c = &m->cfg;
-    const size_t E = c->n_experts, K = c->n_experts_used, H = c->hidden;
+    const size_t E = c->n_experts, K = c->n_experts_used, H = c->hidden, I = c->intermediate;
     float* logits = m->router_logits;
-    vitna_matvec(L->router.data, L->router.dtype, m->xn, logits, L->router.rows, L->router.cols);
+    vitna_matvec_pool(m->cpu_pool, L->router.data, L->router.dtype, m->xn, logits, L->router.rows, L->router.cols);
     int32_t chosen[VITNA_EXPERTS_USED_MAX], order[VITNA_EXPERTS_USED_MAX];
     float weights[VITNA_EXPERTS_USED_MAX];
     route(m, l, pos, logits, chosen, order, weights);
@@ -743,20 +876,56 @@ static bool mixture_of_experts(vitna_llama_t* m, const vitna_llama_layer_t* L, s
     }
 
     memset(m->proj, 0, H * sizeof(float));
-    for (size_t k = 0; k < K; k++) {
-        const vitna_expert_t* x = &L->experts[order[k]];
-        /* The streamed parts are gate, up and down, as vitna_llama_stream_experts placed them. */
-        const void* gate = m->stream ? data[k].part[0] : x->gate.data;
-        const void* up = m->stream ? data[k].part[1] : x->up.data;
-        const void* down = m->stream ? data[k].part[2] : x->down.data;
-        const float w = weights[k];
-        vitna_matvec(gate, x->gate.dtype, m->xn, m->gate, x->gate.rows, x->gate.cols);
-        vitna_matvec(up, x->up.dtype, m->xn, m->up, x->up.rows, x->up.cols);
-        vitna_silu_mul(m->gate, m->up, m->gate, c->intermediate);
-        vitna_matvec(down, x->down.dtype, m->gate, m->expert_out, x->down.rows, x->down.cols);
-        for (size_t i = 0; i < H; i++) {
-            const float scaled = m->expert_out[i] * w;
-            m->proj[i] += scaled;
+    if (m->cpu_pool && m->cpu_threads > 1 && m->moe_gate_buf && m->moe_out_buf) {
+        moe_cpu_job_t job;
+        job.xn = m->xn;
+        job.gate_buf = m->moe_gate_buf;
+        job.out_buf = m->moe_out_buf;
+        job.hidden = H;
+        job.intermediate = I;
+        /* Prime SIMD dispatch on caller before worker threads run. */
+        (void)vitna_matvec_path();
+        vitna_to_f32(NULL, VITNA_DTYPE_Q8_0, NULL, 0);
+        for (size_t k = 0; k < K; k++) {
+            const vitna_expert_t* x = &L->experts[order[k]];
+            job.gate[k] = m->stream ? data[k].part[0] : x->gate.data;
+            job.up[k] = m->stream ? data[k].part[1] : x->up.data;
+            job.down[k] = m->stream ? data[k].part[2] : x->down.data;
+            job.gate_dt[k] = x->gate.dtype;
+            job.up_dt[k] = x->up.dtype;
+            job.down_dt[k] = x->down.dtype;
+            job.gate_rb[k] = (size_t)vitna_row_bytes(x->gate.dtype, H);
+            job.up_rb[k] = (size_t)vitna_row_bytes(x->up.dtype, H);
+            job.down_rb[k] = (size_t)vitna_row_bytes(x->down.dtype, I);
+        }
+        job.per = (I + MOE_CPU_ROW_CHUNK - 1) / MOE_CPU_ROW_CHUNK;
+        vitna_pool_run(m->cpu_pool, K * job.per, moe_cpu_gu_task, &job);
+        job.per = (H + MOE_CPU_ROW_CHUNK - 1) / MOE_CPU_ROW_CHUNK;
+        vitna_pool_run(m->cpu_pool, K * job.per, moe_cpu_down_task, &job);
+        for (size_t k = 0; k < K; k++) {
+            const float* eo = m->moe_out_buf + k * H;
+            const float w = weights[k];
+            for (size_t i = 0; i < H; i++) {
+                const float scaled = eo[i] * w;
+                m->proj[i] += scaled;
+            }
+        }
+    } else {
+        for (size_t k = 0; k < K; k++) {
+            const vitna_expert_t* x = &L->experts[order[k]];
+            /* The streamed parts are gate, up and down, as vitna_llama_stream_experts placed them. */
+            const void* gate = m->stream ? data[k].part[0] : x->gate.data;
+            const void* up = m->stream ? data[k].part[1] : x->up.data;
+            const void* down = m->stream ? data[k].part[2] : x->down.data;
+            const float w = weights[k];
+            vitna_matvec(gate, x->gate.dtype, m->xn, m->gate, x->gate.rows, x->gate.cols);
+            vitna_matvec(up, x->up.dtype, m->xn, m->up, x->up.rows, x->up.cols);
+            vitna_silu_mul(m->gate, m->up, m->gate, I);
+            vitna_matvec(down, x->down.dtype, m->gate, m->expert_out, x->down.rows, x->down.cols);
+            for (size_t i = 0; i < H; i++) {
+                const float scaled = m->expert_out[i] * w;
+                m->proj[i] += scaled;
+            }
         }
     }
     if (m->stream) vitna_expert_stream_release(m->stream, places, K);
@@ -773,18 +942,29 @@ static bool moe_step_on_gpu(vitna_llama_t* m, size_t seq, int32_t token, float* 
     const vitna_llama_config_t* c = &m->cfg;
     const size_t pos = m->past[seq], K = c->n_experts_used;
     char err[512];
+    const bool static_res = vitna_cuda_moe_static_resident(m->cuda);
+    if (static_res && m->trace_positions == 0 && m->pin_positions == 0) {
+        if (!vitna_cuda_moe_step_static(m->cuda, seq, token, pos, logits, err, sizeof(err))) {
+            cuda_failed(m, err);
+            return false;
+        }
+        m->past[seq] = pos + 1;
+        return true;
+    }
     bool ok = true;
     for (size_t l = 0; ok && l < c->n_layers; l++) {
-        const bool guess = l + 1 < c->n_layers;
+        const bool guess = !static_res && l + 1 < c->n_layers;
         ok = vitna_cuda_moe_route(m->cuda, seq, token, pos, l, m->router_logits, guess ? m->pred_logits : NULL, err, sizeof(err));
         if (!ok) break;
         int32_t chosen[VITNA_EXPERTS_USED_MAX], order[VITNA_EXPERTS_USED_MAX];
         float weights[VITNA_EXPERTS_USED_MAX];
         route(m, l, pos, m->router_logits, chosen, order, weights);
-        count_lookahead(m, l, chosen);
-        if (guess) {
-            top_k(m->pred_logits, c->n_experts, K, m->predicted);
-            m->predicted_layer = (int64_t)(l + 1);
+        if (!static_res) {
+            count_lookahead(m, l, chosen);
+            if (guess) {
+                top_k(m->pred_logits, c->n_experts, K, m->predicted);
+                m->predicted_layer = (int64_t)(l + 1);
+            }
         }
         ok = vitna_cuda_moe_experts(m->cuda, l, order, weights, K, guess ? m->predicted : NULL, err, sizeof(err));
     }
@@ -810,21 +990,24 @@ static bool moe_step_on_gpu(vitna_llama_t* m, size_t seq, int32_t token, float* 
 static bool moe_rows_on_gpu(vitna_llama_t* m, const vitna_cuda_row_t* rows, size_t n, float* const* logits, char* err, size_t err_len) {
     const vitna_llama_config_t* c = &m->cfg;
     const size_t E = c->n_experts, K = c->n_experts_used;
+    const bool static_res = vitna_cuda_moe_static_resident(m->cuda);
     bool ok = true;
     for (size_t l = 0; ok && l < c->n_layers; l++) {
-        const bool guess = l + 1 < c->n_layers;
+        const bool guess = !static_res && l + 1 < c->n_layers;
         ok = vitna_cuda_moe_rows_route(m->cuda, rows, n, l, m->rows_logits, guess ? m->rows_next : NULL, err, err_len);
         if (!ok) break;
         for (size_t t = 0; t < n; t++) {
             int32_t chosen[VITNA_EXPERTS_USED_MAX];
             route(m, l, (size_t)rows[t].pos, m->rows_logits + t * E, chosen, m->rows_order + t * K, m->rows_weights + t * K);
-            if (l > 0) { /* the row's guess at this layer, made at the one before */
-                for (size_t a = 0; a < K; a++) {
-                    for (size_t b = 0; b < K; b++) m->predicted_right += m->rows_pred[t * K + b] == chosen[a];
+            if (!static_res) {
+                if (l > 0) { /* the row's guess at this layer, made at the one before */
+                    for (size_t a = 0; a < K; a++) {
+                        for (size_t b = 0; b < K; b++) m->predicted_right += m->rows_pred[t * K + b] == chosen[a];
+                    }
+                    m->predicted_total += K;
                 }
-                m->predicted_total += K;
+                if (guess) top_k(m->rows_next + t * E, E, K, m->rows_pred + t * K);
             }
-            if (guess) top_k(m->rows_next + t * E, E, K, m->rows_pred + t * K);
         }
         ok = vitna_cuda_moe_rows_experts(m->cuda, l, n, m->rows_order, m->rows_weights, K, guess ? m->rows_pred : NULL, err, err_len);
     }
@@ -863,6 +1046,51 @@ size_t vitna_llama_gpu_kv_layers(const vitna_llama_t* m) {
     return 0;
 }
 
+typedef struct {
+    const float* q;
+    const float* kc;
+    const float* vc;
+    float* att;
+    float* scores_pool;
+    size_t ctx;
+    size_t pos;
+    size_t hd;
+    size_t kv_dim;
+    size_t group;
+    float scale;
+} attn_cpu_job_t;
+
+static void attn_head_cpu(const float* qh, const float* kc, const float* vc, float* scores, float* out,
+                          size_t pos, size_t hd, size_t kv_dim, size_t kvh, float scale) {
+    float max = -INFINITY;
+    for (size_t t = 0; t <= pos; t++) {
+        const float* kt = kc + t * kv_dim + kvh * hd;
+        float s = 0.0f;
+        for (size_t d = 0; d < hd; d++) s += qh[d] * kt[d];
+        s *= scale;
+        scores[t] = s;
+        if (s > max) max = s;
+    }
+    float sum = 0.0f;
+    for (size_t t = 0; t <= pos; t++) {
+        scores[t] = expf(scores[t] - max);
+        sum += scores[t];
+    }
+    float inv = 1.0f / sum;
+    memset(out, 0, hd * sizeof(float));
+    for (size_t t = 0; t <= pos; t++) {
+        const float p = scores[t] * inv;
+        const float* vt = vc + t * kv_dim + kvh * hd;
+        for (size_t d = 0; d < hd; d++) out[d] += p * vt[d];
+    }
+}
+
+static void attn_head_task(void* arg, size_t h, size_t worker) {
+    const attn_cpu_job_t* j = (const attn_cpu_job_t*)arg;
+    attn_head_cpu(j->q + h * j->hd, j->kc, j->vc, j->scores_pool + worker * j->ctx, j->att + h * j->hd,
+                  j->pos, j->hd, j->kv_dim, h / j->group, j->scale);
+}
+
 bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits) {
     const vitna_llama_config_t* c = &m->cfg;
     if (seq >= m->seqs || token < 0 || (size_t)token >= c->vocab || m->past[seq] >= m->ctx || m->device_lost) return false;
@@ -883,6 +1111,10 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
         return true;
     }
 #endif
+
+    if (m->cpu_threads > 1 && !m->cpu_pool) {
+        if (!init_cpu_pool(m, m->cpu_threads, NULL, 0)) m->cpu_threads = 1;
+    }
 
     const size_t pos = m->past[seq];
     const size_t H = c->hidden, hd = c->head_dim, half = hd / 2;
@@ -910,9 +1142,14 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
 
         /* Attention */
         vitna_rmsnorm(m->x, L->attn_norm, m->xn, H, c->rms_eps);
-        vitna_matvec(L->q.data, L->q.dtype, m->xn, m->q, L->q.rows, L->q.cols);
-        vitna_matvec(L->k.data, L->k.dtype, m->xn, m->k, L->k.rows, L->k.cols);
-        vitna_matvec(L->v.data, L->v.dtype, m->xn, m->v, L->v.rows, L->v.cols);
+        {
+            const vitna_matvec_out_t qkv[3] = {
+                { L->q.data, L->q.dtype, m->q, L->q.rows },
+                { L->k.data, L->k.dtype, m->k, L->k.rows },
+                { L->v.data, L->v.dtype, m->v, L->v.rows },
+            };
+            vitna_matvec_multi_pool(m->cpu_pool, qkv, 3, m->xn, H);
+        }
         if (c->qk_norm && c->qk_norm_per_head) {
             /* Qwen3: each head of q and k normalized alone, every head with
              * the same weights, as Qwen3MoeAttention normalizes q and k
@@ -929,33 +1166,15 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
         memcpy(kc + pos * kv_dim, m->k, kv_dim * sizeof(float));
         memcpy(vc + pos * kv_dim, m->v, kv_dim * sizeof(float));
 
-        for (size_t h = 0; h < c->n_heads; h++) {
-            const float* qh = m->q + h * hd;
-            const size_t kvh = h / group; /* repeat_kv: query head h reads key-value head h / group */
-            float max = -INFINITY;
-            for (size_t t = 0; t <= pos; t++) {
-                const float* kt = kc + t * kv_dim + kvh * hd;
-                float s = 0.0f;
-                for (size_t d = 0; d < hd; d++) s += qh[d] * kt[d];
-                s *= scale;
-                m->scores[t] = s;
-                if (s > max) max = s;
-            }
-            float sum = 0.0f;
-            for (size_t t = 0; t <= pos; t++) {
-                m->scores[t] = expf(m->scores[t] - max);
-                sum += m->scores[t];
-            }
-            float inv = 1.0f / sum;
-            float* out = m->att + h * hd;
-            memset(out, 0, hd * sizeof(float));
-            for (size_t t = 0; t <= pos; t++) {
-                const float p = m->scores[t] * inv;
-                const float* vt = vc + t * kv_dim + kvh * hd;
-                for (size_t d = 0; d < hd; d++) out[d] += p * vt[d];
+        if (m->cpu_pool && m->cpu_threads > 1 && m->scores_pool && c->n_heads > 1 && pos >= 32) {
+            attn_cpu_job_t aj = { m->q, kc, vc, m->att, m->scores_pool, m->ctx, pos, hd, kv_dim, group, scale };
+            vitna_pool_run(m->cpu_pool, c->n_heads, attn_head_task, &aj);
+        } else {
+            for (size_t h = 0; h < c->n_heads; h++) {
+                attn_head_cpu(m->q + h * hd, kc, vc, m->scores, m->att + h * hd, pos, hd, kv_dim, h / group, scale);
             }
         }
-        vitna_matvec(L->o.data, L->o.dtype, m->att, m->proj, L->o.rows, L->o.cols);
+        vitna_matvec_pool(m->cpu_pool, L->o.data, L->o.dtype, m->att, m->proj, L->o.rows, L->o.cols);
         for (size_t i = 0; i < H; i++) m->x[i] += m->proj[i];
 
         /* MLP */
@@ -963,10 +1182,13 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
         if (c->n_experts) {
             if (!mixture_of_experts(m, L, l, pos)) return false;
         } else {
-            vitna_matvec(L->gate.data, L->gate.dtype, m->xn, m->gate, L->gate.rows, L->gate.cols);
-            vitna_matvec(L->up.data, L->up.dtype, m->xn, m->up, L->up.rows, L->up.cols);
+            const vitna_matvec_out_t gu[2] = {
+                { L->gate.data, L->gate.dtype, m->gate, L->gate.rows },
+                { L->up.data, L->up.dtype, m->up, L->up.rows },
+            };
+            vitna_matvec_multi_pool(m->cpu_pool, gu, 2, m->xn, H);
             vitna_silu_mul(m->gate, m->up, m->gate, c->intermediate);
-            vitna_matvec(L->down.data, L->down.dtype, m->gate, m->proj, L->down.rows, L->down.cols);
+            vitna_matvec_pool(m->cpu_pool, L->down.data, L->down.dtype, m->gate, m->proj, L->down.rows, L->down.cols);
         }
         for (size_t i = 0; i < H; i++) m->x[i] += m->proj[i];
     }
@@ -974,7 +1196,7 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
     m->past[seq] = pos + 1;
     if (logits) {
         vitna_rmsnorm(m->x, m->final_norm, m->xn, H, c->rms_eps);
-        vitna_matvec(m->lm_head.data, m->lm_head.dtype, m->xn, logits, m->lm_head.rows, m->lm_head.cols);
+        vitna_matvec_pool(m->cpu_pool, m->lm_head.data, m->lm_head.dtype, m->xn, logits, m->lm_head.rows, m->lm_head.cols);
     }
     return true;
 }
@@ -1264,7 +1486,8 @@ bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err
         }
         m->rows_max = R;
     }
-    /* The device holds the key-value cache from here on. */
+    /* The device holds the key-value cache and runs the forward pass from here on. */
+    free_cpu_pool(m);
     free(m->k_cache);
     free(m->v_cache);
     m->k_cache = NULL;
@@ -1339,7 +1562,7 @@ const char* vitna_llama_device(const vitna_llama_t* m, char* buf, size_t len) {
         return buf;
     }
 #endif
-    (void)m;
-    snprintf(buf, len, "matvec path %s", vitna_matvec_path());
+    const size_t threads = vitna_llama_threads(m);
+    snprintf(buf, len, "matvec path %s, %zu CPU thread%s", vitna_matvec_path(), threads, threads == 1 ? "" : "s");
     return buf;
 }

@@ -91,6 +91,8 @@ typedef struct {
 
 /* The model's state on a GPU, in model_cuda.cu. */
 struct vitna_cuda_model;
+/* Persistent CPU worker pool (pool.h). */
+struct vitna_pool;
 
 typedef struct {
     vitna_llama_config_t cfg;
@@ -151,8 +153,21 @@ typedef struct {
     int gpu_kv_layers;
     /* Read by vitna_llama_use_cuda for a mixture of experts: --precision fast,
      * a prompt's chunks through tiled matrix products, whose sums run in
-     * another order than a token at a time's (model_cuda.cu, FAST_ROWS). */
+     * another order than a token at a time's (model_cuda.cu, FAST_ROWS), and
+     * single-token static-resident decode through fast quantized kernels. */
     bool gpu_fast;
+    /* Read by vitna_llama_use_cuda for a mixture of experts: require all
+     * experts to be pre-uploaded and statically resident in GPU VRAM without
+     * LRU cache thrashing (--gpu-experts-static). Even when false, static
+     * residency auto-engages whenever all mapped experts fit in VRAM. */
+    bool gpu_experts_static;
+
+    /* Persistent CPU thread pool for multi-threaded CPU decode (--threads). */
+    struct vitna_pool* cpu_pool;
+    size_t cpu_threads;
+    float* moe_gate_buf;      /* [n_experts_used * intermediate] */
+    float* moe_out_buf;       /* [n_experts_used * hidden] */
+    float* scores_pool;       /* [cpu_threads * ctx] */
 
     /* Set when a step on the GPU fails with an error CUDA calls sticky (an
      * illegal address, a kernel that faulted, and others), after which the
@@ -190,6 +205,20 @@ bool vitna_llama_load_ex(vitna_llama_t* m, const char* dir, const char* weights,
                          size_t err_len);
 
 void vitna_llama_free(vitna_llama_t* m);
+
+/**
+ * Configure the CPU thread count used by CPU forward steps (0 picks the
+ * default for this machine; 1 runs single-threaded on the caller). Every
+ * output logit is bit-for-bit identical at any thread count. Call after
+ * vitna_llama_load(_ex) and before stepping.
+ */
+bool vitna_llama_set_threads(vitna_llama_t* m, size_t threads, char* err, size_t err_len);
+
+/** The CPU thread count configured for CPU forward steps (1 or more). */
+size_t vitna_llama_threads(const vitna_llama_t* m);
+
+/** True when a CUDA mixture-of-experts model keeps all experts statically resident in VRAM. */
+bool vitna_llama_gpu_experts_static(const vitna_llama_t* m);
 
 /** Forget every position of every sequence, so each one's next token is at position 0. */
 void vitna_llama_reset(vitna_llama_t* m);
