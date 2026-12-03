@@ -806,6 +806,124 @@ static void test_matvec(void) {
     }
 }
 
+static uint8_t* random_matrix(vitna_dtype_t dt, size_t rows, size_t cols);
+
+static void test_matvec_pool(void) {
+    const vitna_dtype_t dtypes[] = {
+        VITNA_DTYPE_F32, VITNA_DTYPE_BF16, VITNA_DTYPE_F16,
+        VITNA_DTYPE_Q8_0, VITNA_DTYPE_Q2_K, VITNA_DTYPE_Q3_K,
+        VITNA_DTYPE_Q4_K, VITNA_DTYPE_Q5_K, VITNA_DTYPE_Q6_K,
+    };
+    const size_t shapes[][2] = { { 131, 256 }, { 256, 512 } };
+    const size_t thread_counts[] = { 1, 2, 4, 8 };
+
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        const size_t rows = shapes[s][0], cols = shapes[s][1];
+        float* x = (float*)malloc(cols * sizeof(float));
+        float* ref = (float*)malloc(rows * sizeof(float));
+        float* got = (float*)malloc(rows * sizeof(float));
+        for (size_t c = 0; c < cols; c++) x[c] = rnd_f(-2.0f, 2.0f);
+
+        for (size_t d = 0; d < sizeof(dtypes) / sizeof(dtypes[0]); d++) {
+            const vitna_dtype_t dt = dtypes[d];
+            uint8_t* w = random_matrix(dt, rows, cols);
+            CHECK(w != NULL, "alloc %s %zux%zu", vitna_dtype_name(dt), rows, cols);
+            if (!w) continue;
+            vitna_matvec(w, dt, x, ref, rows, cols);
+            bool all_exact = true;
+            for (size_t tc = 0; tc < sizeof(thread_counts) / sizeof(thread_counts[0]); tc++) {
+                vitna_pool_t* pool = vitna_pool_create(thread_counts[tc]);
+                memset(got, 0xFF, rows * sizeof(float));
+                vitna_matvec_pool(pool, w, dt, x, got, rows, cols);
+                if (memcmp(got, ref, rows * sizeof(float)) != 0) all_exact = false;
+                vitna_pool_free(pool);
+            }
+            CHECK(all_exact, "vitna_matvec_pool %s %zux%zu is bit-exact on 1, 2, 4, 8 threads", vitna_dtype_name(dt), rows, cols);
+            free(w);
+        }
+        free(x);
+        free(ref);
+        free(got);
+    }
+
+    /* Mixed-dtype shared-input projection (Q=Q4_K, K=Q4_K, V=Q6_K as in GGUF Q4_K_M). */
+    {
+        const size_t cols = 512, rq = 256, rk = 128, rv = 128;
+        uint8_t* wq = random_matrix(VITNA_DTYPE_Q4_K, rq, cols);
+        uint8_t* wk = random_matrix(VITNA_DTYPE_Q4_K, rk, cols);
+        uint8_t* wv = random_matrix(VITNA_DTYPE_Q6_K, rv, cols);
+        float* x = (float*)malloc(cols * sizeof(float));
+        float* ref_q = (float*)malloc(rq * sizeof(float));
+        float* ref_k = (float*)malloc(rk * sizeof(float));
+        float* ref_v = (float*)malloc(rv * sizeof(float));
+        float* got_q = (float*)malloc(rq * sizeof(float));
+        float* got_k = (float*)malloc(rk * sizeof(float));
+        float* got_v = (float*)malloc(rv * sizeof(float));
+        for (size_t c = 0; c < cols; c++) x[c] = rnd_f(-2.0f, 2.0f);
+        vitna_matvec(wq, VITNA_DTYPE_Q4_K, x, ref_q, rq, cols);
+        vitna_matvec(wk, VITNA_DTYPE_Q4_K, x, ref_k, rk, cols);
+        vitna_matvec(wv, VITNA_DTYPE_Q6_K, x, ref_v, rv, cols);
+        const vitna_matvec_out_t outs[3] = {
+            { wq, VITNA_DTYPE_Q4_K, got_q, rq },
+            { wk, VITNA_DTYPE_Q4_K, got_k, rk },
+            { wv, VITNA_DTYPE_Q6_K, got_v, rv },
+        };
+        bool multi_exact = true;
+        for (size_t tc = 0; tc < sizeof(thread_counts) / sizeof(thread_counts[0]); tc++) {
+            vitna_pool_t* pool = vitna_pool_create(thread_counts[tc]);
+            memset(got_q, 0xFF, rq * sizeof(float));
+            memset(got_k, 0xFF, rk * sizeof(float));
+            memset(got_v, 0xFF, rv * sizeof(float));
+            vitna_matvec_multi_pool(pool, outs, 3, x, cols);
+            if (memcmp(got_q, ref_q, rq * sizeof(float)) != 0 ||
+                memcmp(got_k, ref_k, rk * sizeof(float)) != 0 ||
+                memcmp(got_v, ref_v, rv * sizeof(float)) != 0) {
+                multi_exact = false;
+            }
+            vitna_pool_free(pool);
+        }
+        CHECK(multi_exact, "vitna_matvec_multi_pool mixed Q4_K/Q6_K is bit-exact on 1, 2, 4, 8 threads");
+        free(wq); free(wk); free(wv);
+        free(x); free(ref_q); free(ref_k); free(ref_v);
+        free(got_q); free(got_k); free(got_v);
+    }
+}
+
+static void test_route_softmax_exact(void) {
+    float logits[64];
+    for (int i = 0; i < 64; i++) logits[i] = rnd_f(-4.0f, 4.0f);
+    const int32_t order[8] = { 2, 7, 15, 23, 31, 40, 51, 60 };
+    float w_raw[8], w_norm[8], w_repeat[8];
+    vitna_route_softmax_exact(logits, 64, order, 8, false, w_raw);
+    vitna_route_softmax_exact(logits, 64, order, 8, false, w_repeat);
+    CHECK(memcmp(w_raw, w_repeat, sizeof(w_raw)) == 0, "vitna_route_softmax_exact is repeatable bit for bit");
+
+    double mx = logits[0];
+    for (int i = 1; i < 64; i++) if (logits[i] > mx) mx = logits[i];
+    double sum = 0.0;
+    for (int i = 0; i < 64; i++) sum += exp((double)logits[i] - mx);
+    double worst_raw = 0.0, top_sum = 0.0;
+    for (int k = 0; k < 8; k++) {
+        const double ref = exp((double)logits[order[k]] - mx) / sum;
+        const double diff = fabs((double)w_raw[k] - ref);
+        if (diff > worst_raw) worst_raw = diff;
+        top_sum += ref;
+    }
+    CHECK(worst_raw < 1e-6, "vitna_route_softmax_exact raw matches double softmax (worst %.2e)", worst_raw);
+
+    vitna_route_softmax_exact(logits, 64, order, 8, true, w_norm);
+    double norm_sum = 0.0, worst_norm = 0.0;
+    for (int k = 0; k < 8; k++) {
+        const double ref = (exp((double)logits[order[k]] - mx) / sum) / top_sum;
+        const double diff = fabs((double)w_norm[k] - ref);
+        if (diff > worst_norm) worst_norm = diff;
+        norm_sum += w_norm[k];
+    }
+    CHECK(worst_norm < 1e-6 && fabs(norm_sum - 1.0) < 1e-5,
+          "vitna_route_softmax_exact renormalized matches double softmax and sums to 1 (worst %.2e, sum %.7f)",
+          worst_norm, norm_sum);
+}
+
 static void test_rope(void) {
     const size_t hd = 64;
     float v[64], w[64], cs[32], sn[32];
@@ -2598,6 +2716,8 @@ int main(void) {
     test_wordpiece();
     test_conversions();
     test_matvec();
+    test_matvec_pool();
+    test_route_softmax_exact();
     test_rope();
     test_rmsnorm_and_swiglu();
     test_quantized_gemv();

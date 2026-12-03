@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "pool.h"
 #include "safetensors.h"
 
 #ifdef __cplusplus
@@ -32,6 +33,29 @@ void vitna_to_f32(const void* src, vitna_dtype_t dtype, float* dst, size_t n);
  * rows are (AVX2), or by the scalar loop (elsewhere).
  */
 void vitna_matvec(const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);
+
+/**
+ * y = W x, parallelized across output rows on pool (NULL or 1 thread runs on
+ * the caller). Each row accumulates in the exact same order as vitna_matvec,
+ * so outputs are bit-for-bit identical at any thread count across F32, BF16,
+ * F16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K.
+ */
+void vitna_matvec_pool(vitna_pool_t* pool, const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);
+
+/** One output projection in a shared-input group (vitna_matvec_multi_pool). */
+typedef struct {
+    const void* w;
+    vitna_dtype_t dtype;
+    float* y;
+    size_t rows;
+} vitna_matvec_out_t;
+
+/**
+ * Run n_out projections y_m = W_m x sharing the same input vector x (length
+ * cols) across pool in a single barrier. Each output row is bit-for-bit
+ * identical to calling vitna_matvec separately.
+ */
+void vitna_matvec_multi_pool(vitna_pool_t* pool, const vitna_matvec_out_t* outs, size_t n_out, const float* x, size_t cols);
 
 /** The scalar loop alone, one row at a time: the reference the SIMD paths are tested against. */
 void vitna_matvec_scalar(const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);

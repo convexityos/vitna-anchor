@@ -93,6 +93,18 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
 /** The final RMSNorm and the output projection of the token the layers ran, its vocab logits copied to logits. */
 bool vitna_cuda_moe_head(struct vitna_cuda_model* g, float* logits, char* err, size_t err_len);
 
+/** True when all experts of a mixture of experts are statically pinned in GPU VRAM. */
+bool vitna_cuda_moe_static_resident(const struct vitna_cuda_model* g);
+
+/**
+ * Run one full token step of a static-resident mixture of experts entirely on
+ * the GPU with on-device routing and zero per-layer host synchronization
+ * (replaying a CUDA graph when the KV cache is on-device and within short
+ * attention reach). In --precision exact mode, every logit matches the
+ * layer-by-layer host-routed path bit for bit.
+ */
+bool vitna_cuda_moe_step_static(struct vitna_cuda_model* g, size_t seq, int32_t token, size_t pos, float* logits, char* err, size_t err_len);
+
 /** What the device's expert cache has done so far, in a sentence, for --timing; empty for a dense model. Returns buf. */
 const char* vitna_cuda_moe_report(const struct vitna_cuda_model* g, char* buf, size_t len);
 

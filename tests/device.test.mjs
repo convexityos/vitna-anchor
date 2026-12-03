@@ -74,6 +74,35 @@ test("--gpu-expert-cache is refused without --device cuda, before anything is lo
   }
 });
 
+test("--gpu-experts-static is refused without --device cuda and with --expert-cache, before anything is loaded", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "vitna-device-"));
+  try {
+    const base = ["logits", "--model", join(dir, "no-model"), "--ids", "1", "--out", join(dir, "logits.f32")];
+    let r = run([...base, "--gpu-experts-static"]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--gpu-experts-static needs --device cuda/);
+    assert.doesNotMatch(r.stderr, /cannot read/, "refused before loading anything");
+    r = run([...base, "--device", "cuda", "--gpu-experts-static", "--expert-cache", "512"]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--gpu-experts-static holds all experts in GPU memory and cannot be combined with --expert-cache/);
+    assert.doesNotMatch(r.stderr, /cannot read/, "refused before loading anything");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--threads 0 is refused before anything is loaded", { skip }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "vitna-device-"));
+  try {
+    const r = run(["logits", "--model", join(dir, "no-model"), "--ids", "1", "--out", join(dir, "logits.f32"), "--threads", "0"]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--threads takes a number of threads from 1/);
+    assert.doesNotMatch(r.stderr, /cannot read/, "refused before loading anything");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("--cpu-experts is refused without --device cuda, and with no threads, before anything is loaded", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "vitna-device-"));
   try {

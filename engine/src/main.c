@@ -74,10 +74,15 @@ static void print_usage(const char* prog) {
     printf("--timing, generate also says how the cache did.\n");
     printf("--device cpu|cuda runs the model on the CPU (the default) or on the first CUDA device, which needs an\n");
     printf("engine built with the CUDA path. Asked for a device it cannot use, the engine says why and stops.\n");
+    printf("--threads <n> sets the CPU thread count for CPU decode and embeddings (default: sensible core count for\n");
+    printf("decode, all processors for embeddings). Output logits and embeddings are bit-for-bit identical on any count.\n");
     printf("--gpu-expert-cache <MiB>, with --device cuda, is how much of the GPU holds a mixture of experts' experts, each\n");
     printf("copied in when a layer wants it, from --expert-cache's cache or else the mapped checkpoint (default: what\n");
     printf("the GPU has free once the rest of the model is there, less 512 MiB); the logits are the same, bit for bit,\n");
     printf("whatever its size.\n");
+    printf("--gpu-experts-static, with --device cuda, requires every expert of a mixture of experts to be pre-uploaded\n");
+    printf("and pinned statically in GPU VRAM without LRU cache management (auto-engaged whenever all mapped experts fit;\n");
+    printf("exits non-zero if they do not fit or if combined with --expert-cache).\n");
     printf("--cpu-experts <threads>, with --device cuda, shares a step's experts that the GPU lacks between that many CPU\n");
     printf("threads and copies to the GPU, as many to the CPU as let a layer finish soonest by what each has cost\n");
     printf("lately, and none when copying is sooner, while the GPU runs those it holds. The CPU computes in the GPU's\n");
@@ -86,8 +91,8 @@ static void print_usage(const char* prog) {
     printf("the GPU and the others' in page-locked host memory (default: as many on the GPU as it has room for beside\n");
     printf("the rest of the model and the least expert cache); the logits are the same, bit for bit, whatever n is.\n");
     printf("--precision exact|fast, with --device cuda, for a mixture of experts: fast runs a prompt's chunks of 64\n");
-    printf("tokens or more through tiled matrix products, whose sums run in another order, so its logits are close\n");
-    printf("to exact's and not the same bits; decoding a token at a time is exact either way (default: exact).\n");
+    printf("tokens or more through tiled matrix products and static-resident decode through fast quantized kernels,\n");
+    printf("whose sums run in another order, so its logits are close to exact's and not the same bits (default: exact).\n");
     printf("--ids-file <file> and --prompt-file <file> read --ids or --prompt from a file, for a prompt longer than\n");
     printf("a command line holds.\n\n");
     printf("run       prints the prompt's continuation as it is generated\n");
@@ -158,6 +163,7 @@ typedef struct {
     size_t ctx;
     size_t expert_cache_mib; /* read a mixture of experts' experts from the drive into a cache this large */
     size_t gpu_expert_cache_mib; /* --device cuda: the GPU memory that holds a mixture of experts' experts */
+    bool gpu_experts_static; /* --device cuda: require static VRAM residency for all experts */
     size_t cpu_experts;  /* --device cuda: CPU threads that run the experts the GPU lacks; 0, they are copied in */
     int gpu_kv_layers;   /* --device cuda: the layers whose key-value cache the GPU holds; -1 for as many as fit */
     bool fast;           /* --precision fast */
@@ -170,7 +176,7 @@ typedef struct {
     bool attest_checkpoint;
     size_t speculate;
     size_t parallel;        /* serve: the requests it runs at once, each with a sequence of its own */
-    size_t threads;         /* an embedding model's threads; 0 for every processor */
+    size_t threads;         /* CPU thread count for decode and embeddings; 0 for default */
     const char* pooling;    /* embed: cls or mean in place of the model's pooling */
     vitna_sampling_t sampling;
 } args_t;
@@ -289,6 +295,7 @@ static bool parse_args(int argc, char** argv, args_t* a) {
         else if (TAKE("--top-p")) a->sampling.top_p = (float)atof(v);
         else if (TAKE("--seed")) a->sampling.seed = strtoull(v, NULL, 10);
         else if (strcmp(k, "--greedy") == 0) a->sampling.temperature = 0.0f;
+        else if (strcmp(k, "--gpu-experts-static") == 0) a->gpu_experts_static = true;
         else if (strcmp(k, "--stop-at-special") == 0) a->stop_at_special = true;
         else if (strcmp(k, "--no-prefix-cache") == 0) a->no_prefix_cache = true;
         else if (strcmp(k, "--timing") == 0) a->timing = true;
@@ -710,6 +717,11 @@ static bool load_model(const args_t* a, vitna_llama_t* m) {
         fprintf(stderr, "%s\n", err);
         return false;
     }
+    if (a->threads && !vitna_llama_set_threads(m, a->threads, err, sizeof(err))) {
+        fprintf(stderr, "--threads: %s\n", err);
+        vitna_llama_free(m);
+        return false;
+    }
     if (a->expert_cache_mib && !vitna_llama_stream_experts(m, a->expert_cache_mib << 20, err, sizeof(err))) {
         fprintf(stderr, "--expert-cache: %s\n", err);
         vitna_llama_free(m);
@@ -719,6 +731,14 @@ static bool load_model(const args_t* a, vitna_llama_t* m) {
         fprintf(stderr, "--gpu-expert-cache: this model has no experts\n");
         vitna_llama_free(m);
         return false;
+    }
+    if (a->gpu_experts_static) {
+        if (!m->cfg.n_experts) {
+            fprintf(stderr, "--gpu-experts-static: this model has no experts\n");
+            vitna_llama_free(m);
+            return false;
+        }
+        m->gpu_experts_static = true;
     }
     if (a->gpu_kv_layers >= 0) {
         if (!m->cfg.n_experts) {
@@ -1558,10 +1578,6 @@ static int cmd_serve(const args_t* a) {
     cfg.engine_ctx = NULL;
     if (!a->model) return vitna_server_run(&cfg);
     if (vitna_encoder_wanted(a->model)) return serve_encoder(a, &cfg);
-    if (a->threads) {
-        fprintf(stderr, "--threads is for an embedding model; a model that generates runs on the CPU's one thread or the GPU\n");
-        return 1;
-    }
 
     vitna_tokenizer_t* tok = load_tokenizer(a->model);
     if (!tok) return 1;
@@ -1758,8 +1774,20 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, &a)) return 1;
     /* A device the engine cannot use is refused before anything is loaded,
      * and nothing falls back to the CPU in its place. */
+    if (a.threads == SIZE_MAX) {
+        fprintf(stderr, "--threads takes a number of threads from 1\n");
+        return 1;
+    }
     if (a.gpu_expert_cache_mib && !wants_cuda(&a)) {
         fprintf(stderr, "--gpu-expert-cache needs --device cuda\n");
+        return 1;
+    }
+    if (a.gpu_experts_static && !wants_cuda(&a)) {
+        fprintf(stderr, "--gpu-experts-static needs --device cuda\n");
+        return 1;
+    }
+    if (a.gpu_experts_static && a.expert_cache_mib) {
+        fprintf(stderr, "--gpu-experts-static holds all experts in GPU memory and cannot be combined with --expert-cache\n");
         return 1;
     }
     if (a.cpu_experts && !wants_cuda(&a)) {
