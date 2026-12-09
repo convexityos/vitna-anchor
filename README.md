@@ -1,7 +1,34 @@
 # vitna-anchor
 
 [![CI](https://github.com/convexityos/vitna-anchor/actions/workflows/ci.yml/badge.svg)](https://github.com/convexityos/vitna-anchor/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/convexityos/vitna-anchor?style=flat-square)](https://github.com/convexityos/vitna-anchor/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](LICENSE)
+
+**Pure C + CUDA Mixture-of-Experts (MoE) inference engine, built and verified gate by gate.**
+
+### Highlights (v0.3.0)
+
+- **Qwen3-30B-A3B on an 8GB GPU (1.6x-2.8x faster decode than `llama.cpp`):** Measured on an NVIDIA GeForce RTX 3070 against `llama.cpp` at its best setting on the same BF16, Q8_0, and Q4_K_M files, with logits within `1.37e-4` of the pinned reference and 192/192 identical greedy tokens ([measured below](#speed-beside-llamacpp)).
+- **32K long context with host-memory KV offload:** Reads 32,768-token prompts at 521 tok/s (`--precision fast`, 1,014 tok/s at 4K) with bit-identical logits in exact mode ([measured below](#faster-prompts-in-less-precision)).
+- **Native Anthropic `/v1/messages` + OpenAI `/v1/responses` + `/v1/chat/completions` + `/v1/embeddings`:** Tested directly with Claude Code and Codex against local Qwen3-30B-A3B with tool calls and reasoning preserved ([details](#how-gate-a11-was-checked)).
+- **Quantized GGUF + split checkpoints + static-resident CUDA MoE fast path:** Supports `F32`, `BF16`, `F16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, and `Q6_K`, multi-shard GGUF files, multi-threaded CPU decode (`--threads`), and SHA-256 checkpoint attestation (`--attest-checkpoint`).
+
+### Quick install
+
+```bash
+# Linux (x86_64): fetches SHA-256 verified binary, picks a model that fits your machine, and starts the server
+curl -fsSL https://github.com/convexityos/vitna-anchor/releases/latest/download/install.sh | sh
+
+# Homebrew (macOS arm64 and Linux x86_64)
+brew install convexityos/tap/vitna-anchor
+```
+
+```powershell
+# Windows (x64, PowerShell)
+irm https://github.com/convexityos/vitna-anchor/releases/latest/download/install.ps1 | iex
+```
+
+---
 
 An inference engine in C, with a Node.js command line, being built one gate at a time.
 
