@@ -407,6 +407,15 @@ bool vitna_llama_cuda_probe(char* err, size_t err_len);
 bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err, size_t err_len);
 
 /**
+ * Gate A13: move a loaded model's forward pass to one or more CUDA/HIP devices
+ * with pipeline-parallel layer splitting (gpu_plan.h). device_ids NULL or
+ * n_devices == 0 defaults to device 0. split_ratios NULL splits proportionally
+ * to usable VRAM.
+ */
+bool vitna_llama_use_cuda_plan(vitna_llama_t* m, size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                               const double* split_ratios, char* err, size_t err_len);
+
+/**
  * After vitna_llama_use_cuda, for a mixture of experts: each step runs some
  * of the experts the device lacks on threads CPU threads, while the device
  * runs those it holds and the rest copied in, rather than copying them all in

@@ -1455,6 +1455,11 @@ static bool rope_tables(const vitna_llama_t* m, float** cos_out, float** sin_out
 #endif
 
 bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err, size_t err_len) {
+    return vitna_llama_use_cuda_plan(m, expert_cache_bytes, NULL, 0, NULL, err, err_len);
+}
+
+bool vitna_llama_use_cuda_plan(vitna_llama_t* m, size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                               const double* split_ratios, char* err, size_t err_len) {
 #if defined(VITNA_CUDA)
     if (m->cuda) return true;
     if (m->cfg.n_experts && !m->pred_logits) {
@@ -1465,7 +1470,7 @@ bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err
     }
     float *ct = NULL, *st = NULL;
     if (!rope_tables(m, &ct, &st)) return fail(err, err_len, "out of memory%s%s", NULL, NULL);
-    m->cuda = vitna_cuda_create(m, ct, st, expert_cache_bytes, err, err_len);
+    m->cuda = vitna_cuda_create_plan(m, ct, st, expert_cache_bytes, device_ids, n_devices, split_ratios, err, err_len);
     free(ct);
     free(st);
     if (!m->cuda) return false;
@@ -1496,6 +1501,9 @@ bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err
 #else
     (void)m;
     (void)expert_cache_bytes;
+    (void)device_ids;
+    (void)n_devices;
+    (void)split_ratios;
     return fail(err, err_len, "%s%s", NO_CUDA, NULL);
 #endif
 }
@@ -1558,7 +1566,12 @@ const char* vitna_llama_gpu_report(vitna_llama_t* m, char* buf, size_t len) {
 const char* vitna_llama_device(const vitna_llama_t* m, char* buf, size_t len) {
 #if defined(VITNA_CUDA)
     if (m->cuda) {
-        snprintf(buf, len, "on CUDA device 0, %s", vitna_cuda_device_name(m->cuda));
+        const int n_shards = vitna_cuda_shard_count(m->cuda);
+        if (n_shards > 1) {
+            snprintf(buf, len, "on %d GPU shards, %s", n_shards, vitna_cuda_device_name(m->cuda));
+        } else {
+            snprintf(buf, len, "on CUDA device 0, %s", vitna_cuda_device_name(m->cuda));
+        }
         return buf;
     }
 #endif

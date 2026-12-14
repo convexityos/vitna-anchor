@@ -42,7 +42,7 @@ $(CUDA_OBJ)/%.o: src/%.c | $(CUDA_OBJ)
 $(CUDA_OBJ)/unit_tests.o: tests/unit_tests.c | $(CUDA_OBJ)
 	$(CC) $(CFLAGS) -DVITNA_CUDA=1 -c $< -o $@
 
-$(CUDA_OBJ)/model_cuda.o: src/model_cuda.cu include/gpu_compat.h include/model_cuda.h include/model.h include/expert_stream.h | $(CUDA_OBJ)
+$(CUDA_OBJ)/model_cuda.o: src/model_cuda.cu include/gpu_compat.h include/gpu_plan.h include/model_cuda.h include/model.h include/expert_stream.h | $(CUDA_OBJ)
 	$(NVCC) $(NVCCFLAGS) -arch=$(CUDA_ARCH) -Iinclude -c $< -o $@
 
 $(TARGET): $(OBJS)
@@ -70,7 +70,7 @@ $(HIP_OBJ)/%.o: src/%.c | $(HIP_OBJ)
 $(HIP_OBJ)/unit_tests.o: tests/unit_tests.c | $(HIP_OBJ)
 	$(CC) $(CFLAGS) -DVITNA_CUDA=1 -DVITNA_HIP=1 -c $< -o $@
 
-$(HIP_OBJ)/model_hip.o: src/model_cuda.cu include/gpu_compat.h include/model_cuda.h include/model.h include/expert_stream.h | $(HIP_OBJ)
+$(HIP_OBJ)/model_hip.o: src/model_cuda.cu include/gpu_compat.h include/gpu_plan.h include/model_cuda.h include/model.h include/expert_stream.h | $(HIP_OBJ)
 	$(HIPCC) $(HIPFLAGS) $(HIP_ARCH_FLAG) -x hip -DVITNA_CUDA=1 -DVITNA_HIP=1 -Iinclude -c $< -o $@
 
 $(TARGET): $(OBJS)

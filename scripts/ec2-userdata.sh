@@ -46,31 +46,41 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
 fi
 echo "[vitna-ec2] node $(node -v), clang $(clang --version | head -n1)"
 
-# Mount ephemeral NVMe instance store (if present) at /mnt/nvme for fast
-# scratch benchmarks and drive-streaming tests. Persistent models stay on
-# /home/ubuntu/models (gp3 EBS) so they survive stop/start cycles.
-ROOT_DISK="$(lsblk -no PKNAME "$(findmnt -n -o SOURCE /)" 2>/dev/null | head -n1 || true)"
-NVME_DEV=""
-for dev in /dev/nvme*n1; do
-  [ -b "$dev" ] || continue
-  base="$(basename "$dev")"
-  if [ "$base" = "$ROOT_DISK" ]; then
-    continue
-  fi
-  if ! findmnt -n "$dev" >/dev/null 2>&1; then
-    NVME_DEV="$dev"
-    break
-  fi
-done
+# Mount or reuse ephemeral NVMe instance store (if present) at /mnt/nvme for fast
+# scratch benchmarks and drive-streaming tests. Deep Learning AMIs pre-mount
+# ephemeral NVMe under /opt/dlami/nvme via LVM; reuse it if already mounted.
+if mountpoint -q /opt/dlami/nvme 2>/dev/null; then
+  echo "[vitna-ec2] reusing DLAMI instance store at /opt/dlami/nvme"
+  mkdir -p /opt/dlami/nvme/vitna
+  chown ubuntu:ubuntu /opt/dlami/nvme/vitna
+  ln -sfn /opt/dlami/nvme/vitna /mnt/nvme
+else
+  ROOT_DISK="$(lsblk -no PKNAME "$(findmnt -n -o SOURCE /)" 2>/dev/null | head -n1 || true)"
+  NVME_DEV=""
+  for dev in /dev/nvme*n1; do
+    [ -b "$dev" ] || continue
+    base="$(basename "$dev")"
+    if [ "$base" = "$ROOT_DISK" ]; then
+      continue
+    fi
+    fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
+    if [ "$fstype" = "LVM2_member" ]; then
+      continue
+    fi
+    if ! findmnt -n "$dev" >/dev/null 2>&1; then
+      NVME_DEV="$dev"
+      break
+    fi
+  done
 
-if [ -n "$NVME_DEV" ]; then
-  echo "[vitna-ec2] formatting and mounting instance store $NVME_DEV at /mnt/nvme"
-  if ! blkid "$NVME_DEV" >/dev/null 2>&1; then
-    mkfs.ext4 -F "$NVME_DEV"
+  if [ -n "$NVME_DEV" ]; then
+    echo "[vitna-ec2] formatting and mounting instance store $NVME_DEV at /mnt/nvme"
+    if ! blkid "$NVME_DEV" >/dev/null 2>&1; then
+      mkfs.ext4 -F "$NVME_DEV"
+    fi
+    mkdir -p /mnt/nvme
+    mount "$NVME_DEV" /mnt/nvme && chown ubuntu:ubuntu /mnt/nvme || true
   fi
-  mkdir -p /mnt/nvme
-  mount "$NVME_DEV" /mnt/nvme
-  chown ubuntu:ubuntu /mnt/nvme
 fi
 
 # Install idle auto-stop watchdog so a forgotten GPU box stops itself instead

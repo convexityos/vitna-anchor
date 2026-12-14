@@ -116,6 +116,7 @@
 #include <string.h>
 
 #include "gpu_compat.h"
+#include "gpu_plan.h"
 #include "expert_stream.h"
 #include "model_cuda.h"
 #include "pool.h"
@@ -257,6 +258,7 @@ typedef struct {
     size_t* part_off;
     int n_layers;
     int n_slots;
+    uint32_t place_base;  /* global place offset = layer_begin * n_experts (for expert_stream) */
     eslot_t* slots;
     size_t n_places;
     int32_t* where;       /* [n_places]: the slot holding each, or -1 */
@@ -420,6 +422,23 @@ struct vitna_cuda_model {
     int32_t *e_count, *e_at, *e_fill; /* host [n_experts]: each expert's rows this layer, where its list starts, and a cursor */
     int32_t *e_list, *e_slot;           /* host [n_experts]: the experts wanted, in order, and the slot holding each */
     unsigned char* e_mark;              /* host [n_experts]: experts already in the guess */
+
+    /* Gate A13: pipeline-parallel shard state. For single-GPU runs, n_shards == 1,
+     * shards[0] == this, layer_begin == 0, layer_end == n_layers, holds_embed == true,
+     * holds_head == true. For multi-GPU runs, shards[0..n_shards-1] each own a
+     * contiguous [layer_begin, layer_end) range on their own CUDA/HIP device. */
+    int layer_begin;
+    int layer_end;
+    int total_layers;
+    bool holds_embed;
+    bool holds_head;
+    int n_shards;
+    struct vitna_cuda_model* shards[VITNA_MAX_GPUS];
+    bool peer_ok[VITNA_MAX_GPUS];
+    cudaEvent_t xfer_ready;
+    float* xfer_host;
+    size_t xfer_bytes;
+    vitna_gpu_split_plan_t split_plan;
 };
 
 static bool fail(char* err, size_t err_len, const char* fmt, ...) {
@@ -4277,7 +4296,9 @@ static void enqueue_body(const struct vitna_cuda_model* g) {
     const unsigned int out_blocks = grid_for(g, H);
     const unsigned int embed_blocks = blocks_for((size_t)H, THREADS);
 
-    LAUNCH(g->embed.dtype, embed_kernel, embed_blocks, 0, s, g->embed.w, g->rows, H, g->x);
+    if (g->holds_embed) {
+        LAUNCH(g->embed.dtype, embed_kernel, embed_blocks, 0, s, g->embed.w, g->rows, H, g->x);
+    }
     for (int l = 0; l < g->n_layers; l++) {
         const dlayer_t* L = &g->layers[l];
         enqueue_attention(g, l, 0);
@@ -4394,11 +4415,13 @@ static void enqueue_moe_static_layer(const struct vitna_cuda_model* g, int l, in
     }
 }
 
-/* Full static-resident MoE body (embedding + every layer), capturable into g->body. */
+/* Full static-resident MoE body (embedding + every local layer), capturable into g->body. */
 static void enqueue_moe_static_body(const struct vitna_cuda_model* g) {
     const cudaStream_t s = g->stream;
     const int H = g->hidden;
-    LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)H, THREADS), 0, s, g->embed.w, g->rows, H, g->x);
+    if (g->holds_embed) {
+        LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)H, THREADS), 0, s, g->embed.w, g->rows, H, g->x);
+    }
     for (int l = 0; l < g->n_layers; l++) enqueue_moe_static_layer(g, l, 0);
 }
 
@@ -4420,7 +4443,9 @@ static void enqueue_multi(const struct vitna_cuda_model* g) {
 
     const size_t seq_stride = (size_t)g->ctx * kv_dim;
 
-    LAUNCH(g->embed.dtype, embed_multi_kernel, dim3(blocks_for((size_t)H, THREADS), T), 0, s, g->embed.w, g->rows, H, g->p_x);
+    if (g->holds_embed) {
+        LAUNCH(g->embed.dtype, embed_multi_kernel, dim3(blocks_for((size_t)H, THREADS), T), 0, s, g->embed.w, g->rows, H, g->p_x);
+    }
     for (int l = 0; l < g->n_layers; l++) {
         const dlayer_t* L = &g->layers[l];
         float* kc = g->k_cache + (size_t)l * g->seqs * seq_stride;
@@ -4434,8 +4459,10 @@ static void enqueue_multi(const struct vitna_cuda_model* g) {
                H, g->intermediate, T);
         LAUNCH(L->down.dtype, matvec_add_multi_kernel, out_blocks, 0, s, L->down.w, g->p_gate, g->p_x, H, g->intermediate, T, T);
     }
-    LAUNCH(g->lm_head.dtype, head_multi_kernel, grid_for(g, g->vocab), rows_shared, s, g->p_x, g->final_norm, g->eps, g->lm_head.w, g->p_logits,
-           H, g->vocab, T, T);
+    if (g->holds_head) {
+        LAUNCH(g->lm_head.dtype, head_multi_kernel, grid_for(g, g->vocab), rows_shared, s, g->p_x, g->final_norm, g->eps, g->lm_head.w, g->p_logits,
+               H, g->vocab, T, T);
+    }
 }
 
 /* gemm_few_kernel<DT, FEW_MR, FEW_TB>, whose template takes two more arguments than LAUNCH passes. */
@@ -4503,7 +4530,9 @@ static void enqueue_chunk(const struct vitna_cuda_model* g, int seq, size_t c0, 
     const unsigned int rope_blocks = blocks_for((size_t)T * (g->n_heads + g->n_kv_heads) * (hd / 2), THREADS);
     const unsigned int silu_blocks = blocks_for((size_t)T * I, THREADS);
 
-    LAUNCH(g->embed.dtype, embed_rows_kernel, dim3(blocks_for((size_t)H, THREADS), T), 0, s, g->embed.w, g->p_tokens + c0, H, g->p_x);
+    if (g->holds_embed) {
+        LAUNCH(g->embed.dtype, embed_rows_kernel, dim3(blocks_for((size_t)H, THREADS), T), 0, s, g->embed.w, g->p_tokens + c0, H, g->p_x);
+    }
     for (int l = 0; l < g->n_layers; l++) {
         const dlayer_t* L = &g->layers[l];
         float* kc = g->k_cache + ((size_t)l * g->seqs + seq) * g->ctx * kv_dim;
@@ -4640,7 +4669,7 @@ static void free_experts(struct vitna_cuda_model* g) {
     free(c->held_list);
 }
 
-void vitna_cuda_free(struct vitna_cuda_model* g) {
+static void free_one_shard(struct vitna_cuda_model* g) {
     if (!g) return;
     cudaSetDevice(g->device);
     if (g->stream) cudaStreamSynchronize(g->stream);
@@ -4650,6 +4679,8 @@ void vitna_cuda_free(struct vitna_cuda_model* g) {
     for (int t = 0; t <= MULTI_MAX; t++) {
         if (g->multi[t]) cudaGraphExecDestroy(g->multi[t]);
     }
+    if (g->xfer_ready) cudaEventDestroy(g->xfer_ready);
+    if (g->xfer_host) cudaFreeHost(g->xfer_host);
     if (g->host_multi) cudaFreeHost(g->host_multi);
     if (g->stream) cudaStreamDestroy(g->stream);
     if (g->host_logits) cudaFreeHost(g->host_logits);
@@ -4665,26 +4696,113 @@ void vitna_cuda_free(struct vitna_cuda_model* g) {
     free(g);
 }
 
+void vitna_cuda_free(struct vitna_cuda_model* g) {
+    if (!g) return;
+    const int n = g->n_shards > 1 ? g->n_shards : 1;
+    for (int s = n - 1; s >= 1; s--) {
+        free_one_shard(g->shards[s]);
+        g->shards[s] = NULL;
+    }
+    free_one_shard(g);
+}
+
+static int shard_index_for_layer(const struct vitna_cuda_model* g, size_t global_layer) {
+    const int n = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < n; s++) {
+        const struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if ((int)global_layer >= sh->layer_begin && (int)global_layer < sh->layer_end) return s;
+    }
+    return -1;
+}
+
+static struct vitna_cuda_model* last_shard(struct vitna_cuda_model* g) {
+    return (g && g->n_shards > 1) ? g->shards[g->n_shards - 1] : g;
+}
+
+/* Copy hidden state from shards[dst_s - 1] to shards[dst_s] preserving stream order. */
+static cudaError_t transfer_hidden(struct vitna_cuda_model* root, int dst_s, void* dst_ptr, const void* src_ptr, size_t bytes) {
+    struct vitna_cuda_model* src = root->shards[dst_s - 1];
+    struct vitna_cuda_model* dst = root->shards[dst_s];
+    cudaError_t e = cudaSetDevice(src->device);
+    if (e != cudaSuccess) return e;
+    if (root->peer_ok[dst_s - 1]) {
+        e = cudaEventRecord(src->xfer_ready, src->stream);
+        if (e != cudaSuccess) return e;
+        e = cudaSetDevice(dst->device);
+        if (e != cudaSuccess) return e;
+        e = cudaStreamWaitEvent(dst->stream, src->xfer_ready, 0);
+        if (e != cudaSuccess) return e;
+        if (src->device == dst->device) {
+            return cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, dst->stream);
+        }
+        return cudaMemcpyPeerAsync(dst_ptr, dst->device, src_ptr, src->device, bytes, dst->stream);
+    }
+    if (!root->xfer_host || bytes > root->xfer_bytes) {
+        if (root->xfer_host) {
+            cudaFreeHost(root->xfer_host);
+            root->xfer_host = NULL;
+            root->xfer_bytes = 0;
+        }
+        e = cudaMallocHost((void**)&root->xfer_host, bytes);
+        if (e != cudaSuccess) return e;
+        root->xfer_bytes = bytes;
+    }
+    e = cudaMemcpyAsync(root->xfer_host, src_ptr, bytes, cudaMemcpyDeviceToHost, src->stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(src->stream);
+    if (e != cudaSuccess) return e;
+    e = cudaSetDevice(dst->device);
+    if (e != cudaSuccess) return e;
+    return cudaMemcpyAsync(dst_ptr, root->xfer_host, bytes, cudaMemcpyHostToDevice, dst->stream);
+}
+
+int vitna_cuda_shard_count(const struct vitna_cuda_model* g) {
+    return g ? (g->n_shards > 0 ? g->n_shards : 1) : 0;
+}
+
+const char* vitna_cuda_plan_summary(const struct vitna_cuda_model* g, char* buf, size_t len) {
+    if (!buf || len == 0) return buf;
+    buf[0] = '\0';
+    if (!g || g->n_shards <= 1) return buf;
+    return vitna_gpu_plan_format(&g->split_plan, buf, len);
+}
+
 int vitna_cuda_kv_layers(const struct vitna_cuda_model* g) {
-    return g ? g->kv_layers : 0;
+    if (!g) return 0;
+    const int n = g->n_shards > 0 ? g->n_shards : 1;
+    int sum = 0;
+    for (int s = 0; s < n; s++) {
+        const struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        sum += sh->kv_layers;
+    }
+    return sum;
 }
 
 void vitna_cuda_test_fast_rows(struct vitna_cuda_model* g, size_t n) {
-    if (g && g->fast && n >= 1 && n < (size_t)g->fast_rows) g->fast_rows = (int)n;
+    if (!g) return;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if (sh->fast && n >= 1 && n < (size_t)sh->fast_rows) sh->fast_rows = (int)n;
+    }
 }
 
 void vitna_cuda_test_long_from(struct vitna_cuda_model* g, size_t n) {
-    if (!g || !long_capable(g)) return;
-    if (n < (size_t)g->long_from) {
-        g->long_from = (int)n;
-        if (g->moe && g->body) {
-            cudaSetDevice(g->device);
-            if (g->stream) cudaStreamSynchronize(g->stream);
-            cudaGraphExecDestroy(g->body);
-            g->body = NULL;
+    if (!g) return;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if (!long_capable(sh)) continue;
+        if (n < (size_t)sh->long_from) {
+            sh->long_from = (int)n;
+            if (sh->moe && sh->body) {
+                cudaSetDevice(sh->device);
+                if (sh->stream) cudaStreamSynchronize(sh->stream);
+                cudaGraphExecDestroy(sh->body);
+                sh->body = NULL;
+            }
         }
+        sh->long_run = 1;
     }
-    g->long_run = 1;
 }
 
 const char* vitna_cuda_device_name(const struct vitna_cuda_model* g) {
@@ -4693,8 +4811,12 @@ const char* vitna_cuda_device_name(const struct vitna_cuda_model* g) {
 
 void vitna_cuda_wait(struct vitna_cuda_model* g) {
     if (!g) return;
-    cudaSetDevice(g->device);
-    if (g->stream) cudaStreamSynchronize(g->stream);
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        cudaSetDevice(sh->device);
+        if (sh->stream) cudaStreamSynchronize(sh->stream);
+    }
 }
 
 bool vitna_cuda_lost(struct vitna_cuda_model* g, char* err, size_t err_len) {
@@ -4703,11 +4825,17 @@ bool vitna_cuda_lost(struct vitna_cuda_model* g, char* err, size_t err_len) {
      * illegal address it answers cudaSuccess the second time it is asked,
      * while every launch, copy and wait still fails. */
     cudaGetLastError();
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
-    if (e == cudaSuccess) return false;
-    fail(err, err_len, "%s (%s)", cudaGetErrorString(e), cudaGetErrorName(e));
-    return true;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        cudaError_t e = cudaSetDevice(sh->device);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(sh->stream);
+        if (e != cudaSuccess) {
+            fail(err, err_len, "%s (%s)", cudaGetErrorString(e), cudaGetErrorName(e));
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Whether the GPU kernels can take the model: every matrix in a dtype they
@@ -4793,21 +4921,25 @@ static bool check_shapes(const vitna_llama_t* m, char* err, size_t err_len) {
  * EXPERT_MARGIN, and no more than one for every expert; the stream the
  * copies run on and the events that mark them; and the memory they come
  * from, registered with the device so they run at the bus's full speed. */
-static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, size_t expert_cache_bytes, char* err, size_t err_len) {
+static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, size_t expert_cache_bytes, bool register_host,
+                           size_t same_dev_rem, char* err, size_t err_len) {
     const vitna_llama_config_t* c = &m->cfg;
+    const size_t n_local = (size_t)g->n_layers;
+    const size_t l0 = (size_t)g->layer_begin;
     expert_cache_t* ec = &g->ec;
-    ec->n_layers = (int)c->n_layers;
-    ec->part_bytes = (size_t*)calloc(c->n_layers * 3, sizeof(size_t));
-    ec->part_off = (size_t*)calloc(c->n_layers * 3, sizeof(size_t));
-    ec->layer_base = (unsigned char**)calloc(c->n_layers, sizeof(unsigned char*));
-    ec->layer_stride = (size_t*)calloc(c->n_layers, sizeof(size_t));
+    ec->n_layers = (int)n_local;
+    ec->place_base = (uint32_t)(l0 * c->n_experts);
+    ec->part_bytes = (size_t*)calloc(n_local * 3, sizeof(size_t));
+    ec->part_off = (size_t*)calloc(n_local * 3, sizeof(size_t));
+    ec->layer_base = (unsigned char**)calloc(n_local, sizeof(unsigned char*));
+    ec->layer_stride = (size_t*)calloc(n_local, sizeof(size_t));
     if (!ec->part_bytes || !ec->part_off || !ec->layer_base || !ec->layer_stride) return fail(err, err_len, "out of memory");
     ec->slot_bytes = 0;
     size_t total_static_bytes = 0;
-    for (size_t l = 0; l < c->n_layers; l++) {
-        const vitna_expert_t* x0 = &m->layers[l].experts[0];
-        size_t* bytes = ec->part_bytes + 3 * l;
-        size_t* off = ec->part_off + 3 * l;
+    for (size_t ll = 0; ll < n_local; ll++) {
+        const vitna_expert_t* x0 = &m->layers[l0 + ll].experts[0];
+        size_t* bytes = ec->part_bytes + 3 * ll;
+        size_t* off = ec->part_off + 3 * ll;
         bytes[0] = matrix_bytes(&x0->gate);
         bytes[1] = matrix_bytes(&x0->up);
         bytes[2] = matrix_bytes(&x0->down);
@@ -4815,11 +4947,11 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         off[1] = padded(bytes[0]);
         off[2] = off[1] + padded(bytes[1]);
         const size_t end = off[2] + padded(bytes[2]);
-        ec->layer_stride[l] = end;
+        ec->layer_stride[ll] = end;
         total_static_bytes += c->n_experts * end;
         if (end > ec->slot_bytes) ec->slot_bytes = end;
     }
-    ec->n_places = c->n_layers * c->n_experts;
+    ec->n_places = n_local * c->n_experts;
     const size_t need = 2 * c->n_experts_used; /* a layer's experts, and its guess at the next layer's */
 
     if (m->gpu_experts_static && m->stream) {
@@ -4829,7 +4961,8 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
     size_t free_b = 0, total_b = 0;
     cudaError_t e = cudaMemGetInfo(&free_b, &total_b);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot ask the device what memory it has free", e);
-    const size_t budget_b = expert_cache_bytes ? expert_cache_bytes : (free_b > EXPERT_MARGIN ? free_b - EXPERT_MARGIN : 0);
+    const size_t eff_free = (same_dev_rem > 1 && free_b > EXPERT_MARGIN) ? (free_b - EXPERT_MARGIN) / same_dev_rem + EXPERT_MARGIN : free_b;
+    const size_t budget_b = expert_cache_bytes ? expert_cache_bytes : (eff_free > EXPERT_MARGIN ? eff_free - EXPERT_MARGIN : 0);
 
     if (m->gpu_experts_static && total_static_bytes > budget_b) {
         return fail(err, err_len,
@@ -4846,9 +4979,9 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         e = cudaMalloc((void**)&ec->mem, total_static_bytes);
         if (e == cudaSuccess) {
             size_t run_off = 0;
-            for (size_t l = 0; l < c->n_layers; l++) {
-                ec->layer_base[l] = ec->mem + run_off;
-                run_off += c->n_experts * ec->layer_stride[l];
+            for (size_t ll = 0; ll < n_local; ll++) {
+                ec->layer_base[ll] = ec->mem + run_off;
+                run_off += c->n_experts * ec->layer_stride[ll];
             }
             /* Stage through a small reusable pinned host buffer for full PCIe H2D speed
              * without locking the entire mapped checkpoint with cudaHostRegister. */
@@ -4858,27 +4991,27 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
                 cudaGetLastError();
                 stage = NULL;
             }
-            for (size_t l = 0; e == cudaSuccess && l < c->n_layers; l++) {
-                const size_t stride = ec->layer_stride[l];
-                const size_t* bytes = ec->part_bytes + 3 * l;
-                const size_t* off = ec->part_off + 3 * l;
+            for (size_t ll = 0; e == cudaSuccess && ll < n_local; ll++) {
+                const size_t stride = ec->layer_stride[ll];
+                const size_t* bytes = ec->part_bytes + 3 * ll;
+                const size_t* off = ec->part_off + 3 * ll;
                 if (stage && stride <= stage_cap) {
                     const size_t per_batch = stage_cap / stride;
                     for (size_t x0 = 0; e == cudaSuccess && x0 < c->n_experts; x0 += per_batch) {
                         const size_t cnt = c->n_experts - x0 < per_batch ? c->n_experts - x0 : per_batch;
                         for (size_t j = 0; j < cnt; j++) {
-                            const vitna_expert_t* ex = &m->layers[l].experts[x0 + j];
+                            const vitna_expert_t* ex = &m->layers[l0 + ll].experts[x0 + j];
                             unsigned char* dst = stage + j * stride;
                             memcpy(dst + off[0], ex->gate.data, bytes[0]);
                             memcpy(dst + off[1], ex->up.data, bytes[1]);
                             memcpy(dst + off[2], ex->down.data, bytes[2]);
                         }
-                        e = cudaMemcpy(ec->layer_base[l] + x0 * stride, stage, cnt * stride, cudaMemcpyHostToDevice);
+                        e = cudaMemcpy(ec->layer_base[ll] + x0 * stride, stage, cnt * stride, cudaMemcpyHostToDevice);
                     }
                 } else {
                     for (size_t x = 0; e == cudaSuccess && x < c->n_experts; x++) {
-                        const vitna_expert_t* ex = &m->layers[l].experts[x];
-                        unsigned char* dst = ec->layer_base[l] + x * stride;
+                        const vitna_expert_t* ex = &m->layers[l0 + ll].experts[x];
+                        unsigned char* dst = ec->layer_base[ll] + x * stride;
                         e = cudaMemcpy(dst + off[0], ex->gate.data, bytes[0], cudaMemcpyHostToDevice);
                         if (e == cudaSuccess) e = cudaMemcpy(dst + off[1], ex->up.data, bytes[1], cudaMemcpyHostToDevice);
                         if (e == cudaSuccess) e = cudaMemcpy(dst + off[2], ex->down.data, bytes[2], cudaMemcpyHostToDevice);
@@ -4904,7 +5037,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
     }
 
     size_t slots = expert_cache_bytes ? expert_cache_bytes / ec->slot_bytes
-                                      : (free_b > EXPERT_MARGIN ? (free_b - EXPERT_MARGIN) / ec->slot_bytes : 0);
+                                      : (eff_free > EXPERT_MARGIN ? (eff_free - EXPERT_MARGIN) / ec->slot_bytes : 0);
     if (slots > ec->n_places) slots = ec->n_places; /* a slot for every expert holds them all */
     if (slots < need || !fits_int(slots)) {
         return fail(err, err_len,
@@ -4941,38 +5074,42 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         ec->stream = m->stream;
         const size_t host_slots = vitna_expert_stream_slots(m->stream);
         ec->p_max = host_slots >= need + PENDING_MAX ? PENDING_MAX : (host_slots > need ? (int)(host_slots - need) : 0);
-        size_t bytes = 0;
-        void* mem = vitna_expert_stream_memory(m->stream, &bytes);
-        if (cudaHostRegister(mem, bytes, cudaHostRegisterDefault) == cudaSuccess) {
-            ec->registered[ec->n_registered++] = mem;
-        } else {
-            cudaGetLastError();
-            ec->pinned = false;
+        if (register_host) {
+            size_t bytes = 0;
+            void* mem = vitna_expert_stream_memory(m->stream, &bytes);
+            if (cudaHostRegister(mem, bytes, cudaHostRegisterDefault) == cudaSuccess) {
+                ec->registered[ec->n_registered++] = mem;
+            } else {
+                cudaGetLastError();
+                ec->pinned = false;
+            }
         }
     } else {
         /* The mapped checkpoint, registered read-only: its pages are read in
          * as the copies need them, and stay the operating system's. */
         ec->parts = (const void**)malloc(ec->n_places * 3 * sizeof(void*));
         if (!ec->parts) return fail(err, err_len, "out of memory");
-        for (size_t l = 0; l < c->n_layers; l++) {
+        for (size_t ll = 0; ll < n_local; ll++) {
             for (size_t x = 0; x < c->n_experts; x++) {
-                const vitna_expert_t* ex = &m->layers[l].experts[x];
-                const void** p = ec->parts + (l * c->n_experts + x) * 3;
+                const vitna_expert_t* ex = &m->layers[l0 + ll].experts[x];
+                const void** p = ec->parts + (ll * c->n_experts + x) * 3;
                 p[0] = ex->gate.data;
                 p[1] = ex->up.data;
                 p[2] = ex->down.data;
             }
         }
-        int read_only = 0;
-        if (cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, g->device) != cudaSuccess) read_only = 0;
-        for (size_t i = 0; i < m->n_shards; i++) {
-            void* base = m->shards[i].mmap.data;
-            const size_t bytes = (m->shards[i].mmap.size + 4095) / 4096 * 4096;
-            if (read_only && cudaHostRegister(base, bytes, cudaHostRegisterReadOnly) == cudaSuccess) {
-                ec->registered[ec->n_registered++] = base;
-            } else {
-                cudaGetLastError();
-                ec->pinned = false;
+        if (register_host) {
+            int read_only = 0;
+            if (cudaDeviceGetAttribute(&read_only, cudaDevAttrHostRegisterReadOnlySupported, g->device) != cudaSuccess) read_only = 0;
+            for (size_t i = 0; i < m->n_shards; i++) {
+                void* base = m->shards[i].mmap.data;
+                const size_t bytes = (m->shards[i].mmap.size + 4095) / 4096 * 4096;
+                if (read_only && cudaHostRegister(base, bytes, cudaHostRegisterReadOnly) == cudaSuccess) {
+                    ec->registered[ec->n_registered++] = base;
+                } else {
+                    cudaGetLastError();
+                    ec->pinned = false;
+                }
             }
         }
     }
@@ -4994,9 +5131,9 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
 
 /* The bytes of a slot of the expert cache, as create_experts lays it out:
  * the largest of any layer's gate, up and down, each padded. */
-static size_t expert_slot_bytes(const vitna_llama_t* m) {
+static size_t expert_slot_bytes_range(const vitna_llama_t* m, size_t l_begin, size_t l_end) {
     size_t slot = 0;
-    for (size_t l = 0; l < m->cfg.n_layers; l++) {
+    for (size_t l = l_begin; l < l_end; l++) {
         const vitna_expert_t* x0 = &m->layers[l].experts[0];
         const size_t bytes = padded(matrix_bytes(&x0->gate)) + padded(matrix_bytes(&x0->up)) + padded(matrix_bytes(&x0->down));
         if (bytes > slot) slot = bytes;
@@ -5004,34 +5141,33 @@ static size_t expert_slot_bytes(const vitna_llama_t* m) {
     return slot;
 }
 
-struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab, size_t expert_cache_bytes,
-                                           char* err, size_t err_len) {
+static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab, int device_id,
+                                             size_t layer_begin, size_t layer_end, bool holds_embed, bool holds_head,
+                                             size_t expert_cache_bytes, int kv_layers_override, bool register_host, size_t same_dev_rem,
+                                             char* err, size_t err_len) {
     const vitna_llama_config_t* c = &m->cfg;
-    if (!vitna_cuda_probe(err, err_len)) return NULL;
-    if (c->head_dim > THREADS || c->head_dim % 4 != 0) {
-        fail(err, err_len, "head_dim %zu is not supported on the GPU: it must be a multiple of 4 and at most %d", c->head_dim, THREADS);
-        return NULL;
-    }
-    if (!check_shapes(m, err, err_len)) return NULL;
+    const size_t n_local = layer_end - layer_begin;
     const size_t q_dim = c->n_heads * c->head_dim;
     const size_t kv_dim = c->n_kv_heads * c->head_dim;
     const size_t half = c->head_dim / 2;
     const size_t layer_floats = m->seqs * m->ctx * kv_dim; /* a layer's keys, or its values */
-    if (!fits_int(c->vocab) || !fits_int(c->hidden) || !fits_int(c->intermediate) || !fits_int(q_dim) ||
-        !fits_int(m->ctx) || !fits_int(c->n_layers) || !fits_int(m->seqs)) {
-        fail(err, err_len, "the model's dimensions are too large for the GPU path");
-        return NULL;
-    }
 
     struct vitna_cuda_model* g = (struct vitna_cuda_model*)calloc(1, sizeof(*g));
-    if (g) g->layers = (dlayer_t*)calloc(c->n_layers, sizeof(dlayer_t));
+    if (g) g->layers = (dlayer_t*)calloc(n_local, sizeof(dlayer_t));
     if (!g || !g->layers) {
         free(g);
         fail(err, err_len, "out of memory");
         return NULL;
     }
-    g->device = 0;
-    g->n_layers = (int)c->n_layers;
+    g->device = device_id;
+    g->layer_begin = (int)layer_begin;
+    g->layer_end = (int)layer_end;
+    g->total_layers = (int)c->n_layers;
+    g->holds_embed = holds_embed;
+    g->holds_head = holds_head;
+    g->n_shards = 1;
+    g->shards[0] = g;
+    g->n_layers = (int)n_local;
     g->hidden = (int)c->hidden;
     g->intermediate = (int)c->intermediate;
     g->n_heads = (int)c->n_heads;
@@ -5048,7 +5184,6 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
     g->renormalize = c->renormalize;
     g->n_experts = (int)c->n_experts;
     g->n_used = (int)c->n_experts_used;
-    /* A mixture of experts runs a token at a time, its prompts too. */
     g->prompt = !g->moe && prompt_batches(g);
     g->long_from = LONG_FROM;
     g->fast = m->gpu_fast && g->moe;
@@ -5060,14 +5195,14 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
     cudaDeviceProp prop;
     if (e == cudaSuccess) e = cudaGetDeviceProperties(&prop, g->device);
     if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&g->stream, cudaStreamNonBlocking);
-    if (e == cudaSuccess) e = cudaMallocHost((void**)&g->host_logits, c->vocab * sizeof(float));
+    if (e == cudaSuccess) e = cudaEventCreateWithFlags(&g->xfer_ready, cudaEventDisableTiming);
+    if (e == cudaSuccess && holds_head) e = cudaMallocHost((void**)&g->host_logits, c->vocab * sizeof(float));
     if (e == cudaSuccess && g->moe) e = cudaMallocHost((void**)&g->host_router, 2 * c->n_experts * sizeof(float));
-    /* A mixture's rows: their routing and their logits come back through pinned memory. */
     if (e == cudaSuccess && g->moe) e = cudaMallocHost((void**)&g->h_idx, (size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t));
     if (e == cudaSuccess && g->moe) e = cudaMallocHost((void**)&g->h_w, (size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
     if (e == cudaSuccess && g->fast) e = cudaMallocHost((void**)&g->h_slots, (size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t));
     if (e == cudaSuccess && g->moe) e = cudaMallocHost((void**)&g->h_rrouter, (size_t)2 * MOE_ROWS * c->n_experts * sizeof(float));
-    if (e == cudaSuccess && g->moe) e = cudaMallocHost((void**)&g->h_rlogits, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
+    if (e == cudaSuccess && g->moe && holds_head) e = cudaMallocHost((void**)&g->h_rlogits, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
     if (g->moe) {
         g->e_count = (int32_t*)calloc(c->n_experts, sizeof(int32_t));
         g->e_at = (int32_t*)calloc(c->n_experts, sizeof(int32_t));
@@ -5076,51 +5211,47 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         g->e_slot = (int32_t*)calloc(c->n_experts, sizeof(int32_t));
         g->e_mark = (unsigned char*)calloc(c->n_experts, 1);
         if (e == cudaSuccess && (!g->e_count || !g->e_at || !g->e_fill || !g->e_list || !g->e_slot || !g->e_mark)) e = cudaErrorMemoryAllocation;
-        /* As many rows as norm_multi_to_shared can hold in 48 KB beside its own reductions. */
         g->rows_g = (int)((48 * 1024 - 1024) / (c->hidden * sizeof(float)));
         if (g->rows_g > MULTI_MAX) g->rows_g = MULTI_MAX;
     }
-    /* Several steps at once take up to MULTI_MAX tokens, as many as fit their
-     * normalized rows in 48 KB of shared memory, in the prompt's scratch. */
     g->multi_max = g->prompt ? (int)(48 * 1024 / (c->hidden * sizeof(float))) : 0;
     if (g->multi_max > MULTI_MAX) g->multi_max = MULTI_MAX;
     if (g->multi_max < 2) g->multi_max = 0;
-    if (e == cudaSuccess && g->multi_max) e = cudaMallocHost((void**)&g->host_multi, (size_t)MULTI_MAX * c->vocab * sizeof(float));
+    if (e == cudaSuccess && g->multi_max && holds_head) e = cudaMallocHost((void**)&g->host_multi, (size_t)MULTI_MAX * c->vocab * sizeof(float));
     if (e != cudaSuccess) {
-        fail_cuda(err, err_len, "cannot use CUDA device 0", e);
-        vitna_cuda_free(g);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "cannot use CUDA device %d", g->device);
+        fail_cuda(err, err_len, msg, e);
+        free_one_shard(g);
         return NULL;
     }
     snprintf(g->name, sizeof(g->name), "%s (%s %d.%d)", prop.name, VITNA_GPU_BACKEND_NAME, prop.major, prop.minor);
 #if defined(VITNA_HIP)
     if (g->fast) {
         fail(err, err_len, "--precision fast uses NVIDIA WMMA tensor cores and is not yet implemented on AMD HIP (%s)", g->name);
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
 #else
     if (g->fast && prop.major < 7) {
         fail(err, err_len, "--precision fast runs on tensor cores, which %s does not have: it needs compute capability 7.0 or later", g->name);
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
 #endif
     g->max_blocks = 8 * prop.multiProcessorCount;
     if (attention_shared(g) > 48 * 1024) {
         fail(err, err_len, "the GPU path's attention needs --ctx at most %d for this model", (int)(((48 * 1024 / sizeof(float)) / (g->n_heads / g->n_kv_heads) - g->head_dim) * ATTENTION_SPLITS));
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
 
-    /* One allocation: the weights, the rotary tables, the key-value cache and
-     * the scratch. A mixture of experts' experts are not among the weights:
-     * they go in the expert cache, allocated after this. */
     const bool tied = m->lm_head.data == m->embed.data;
     size_t total = 0;
-    for (size_t l = 0; l < c->n_layers; l++) {
-        const vitna_llama_layer_t* L = &m->layers[l];
+    for (size_t ll = 0; ll < n_local; ll++) {
+        const vitna_llama_layer_t* L = &m->layers[layer_begin + ll];
         const vitna_matrix_t* mats[8] = { &L->q, &L->k, &L->v, &L->o, &L->gate, &L->up, &L->down, &L->router };
-        for (int i = 0; i < 8; i++) total += padded(matrix_bytes(mats[i])); /* those a model lacks are empty */
+        for (int i = 0; i < 8; i++) total += padded(matrix_bytes(mats[i]));
         total += 2 * padded(c->hidden * sizeof(float));
         if (c->qk_norm) {
             total += c->qk_norm_per_head ? 2 * padded(c->head_dim * sizeof(float)) : padded(q_dim * sizeof(float)) + padded(kv_dim * sizeof(float));
@@ -5130,12 +5261,12 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         total += padded(kv_dim * sizeof(float)) + padded(2 * c->n_experts * sizeof(float)) +
                  padded(c->n_experts_used * c->intermediate * sizeof(float)) +
                  padded(EXPERTS_MAX * sizeof(int32_t)) + padded(EXPERTS_MAX * sizeof(float));
-        /* A pass of rows. */
         total += padded(MOE_ROWS * sizeof(row_t)) + 5 * padded((size_t)MOE_ROWS * c->hidden * sizeof(float)) +
                  2 * padded((size_t)MOE_ROWS * q_dim * sizeof(float)) + padded((size_t)MOE_ROWS * kv_dim * sizeof(float)) +
                  padded((size_t)MOE_ROWS * c->intermediate * sizeof(float)) + padded((size_t)2 * MOE_ROWS * c->n_experts * sizeof(float)) +
-                 padded((size_t)LOGIT_ROWS * c->vocab * sizeof(float)) + padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t)) +
+                 padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t)) +
                  padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
+        if (holds_head) total += padded((size_t)LOGIT_ROWS * c->vocab * sizeof(float));
         if (g->fast) {
             const size_t er = (size_t)MOE_ROWS * c->n_experts_used;
             const size_t q8_vec_n = c->hidden > q_dim ? c->hidden : q_dim;
@@ -5145,16 +5276,15 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
                      padded(c->n_experts_used * q8_1_shared_bytes((int)c->intermediate));
         }
     }
-    total += padded(matrix_bytes(&m->embed));
-    if (!tied) total += padded(matrix_bytes(&m->lm_head));
-    total += padded(c->hidden * sizeof(float));
+    if (holds_embed) total += padded(matrix_bytes(&m->embed));
+    if (holds_head && !(tied && holds_embed)) total += padded(matrix_bytes(&m->lm_head));
+    if (holds_head) total += padded(c->hidden * sizeof(float));
     total += 2 * padded(m->ctx * half * sizeof(float));
-    /* Attention's slices and counts, for each of up to MULTI_MAX tokens (a step uses the first). */
     const size_t slices = MULTI_MAX * c->n_heads * ATTENTION_SPLITS;
     total += padded(c->hidden * sizeof(float)) + 2 * padded(q_dim * sizeof(float)) + padded(c->intermediate * sizeof(float)) +
-             padded(c->vocab * sizeof(float)) + 2 * padded(slices * sizeof(float)) + padded(slices * c->head_dim * sizeof(float)) +
+             2 * padded(slices * sizeof(float)) + padded(slices * c->head_dim * sizeof(float)) +
              padded(MULTI_MAX * c->n_kv_heads * sizeof(unsigned int)) + padded(MULTI_MAX * sizeof(row_t));
-    /* A prompt's chunk, its logits and its tokens. */
+    if (holds_head) total += padded(c->vocab * sizeof(float));
     size_t P = 0;
     if (g->prompt) {
         const size_t per_token = (2 * c->hidden + 2 * q_dim + 2 * c->intermediate) * sizeof(float);
@@ -5164,52 +5294,48 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         if (P > m->ctx) P = m->ctx;
     }
     g->prefill = P;
-    if (g->prompt) total += 2 * padded(P * c->hidden * sizeof(float)) + 2 * padded(P * q_dim * sizeof(float)) +
-             2 * padded(P * c->intermediate * sizeof(float)) + padded((size_t)LOGIT_ROWS * c->vocab * sizeof(float)) +
-             padded(m->ctx * sizeof(int32_t));
-    /* A long context's chunks, for each of up to MULTI_MAX rows. */
+    if (g->prompt) {
+        total += 2 * padded(P * c->hidden * sizeof(float)) + 2 * padded(P * q_dim * sizeof(float)) +
+                 2 * padded(P * c->intermediate * sizeof(float));
+        if (holds_head) total += padded((size_t)LOGIT_ROWS * c->vocab * sizeof(float));
+        if (holds_embed) total += padded(m->ctx * sizeof(int32_t));
+    }
     const size_t lslices = (size_t)MULTI_MAX * c->n_heads * g->chunks_max;
     if (long_capable(g)) total += 2 * padded(lslices * sizeof(float)) + padded(lslices * c->head_dim * sizeof(float));
 
-    /* Gate A10: the key-value cache's layers go on the device while it has
-     * room for them beside the rest and the expert cache's least (or the
-     * expert cache asked for); the others' stay in page-locked host memory,
-     * through a staging copy on the device. Each byte of the cache is read
-     * by every token that attends to it, and an expert's only by the tokens
-     * routed to it, so the cache comes first. --gpu-kv-layers sets the
-     * number instead. */
-    size_t kv_layers = c->n_layers;
+    size_t kv_layers = n_local;
     if (g->moe) {
         size_t free_b = 0, total_b = 0;
         e = cudaMemGetInfo(&free_b, &total_b);
         if (e != cudaSuccess) {
             fail_cuda(err, err_len, "cannot ask the device what memory it has free", e);
-            vitna_cuda_free(g);
+            free_one_shard(g);
             return NULL;
         }
-        const size_t experts = (expert_cache_bytes ? expert_cache_bytes : 2 * c->n_experts_used * expert_slot_bytes(m)) + EXPERT_MARGIN + KV_HEADROOM;
+        const size_t eff_free = (same_dev_rem > 1 && free_b > EXPERT_MARGIN) ? (free_b - EXPERT_MARGIN) / same_dev_rem + EXPERT_MARGIN : free_b;
+        const size_t experts = (expert_cache_bytes ? expert_cache_bytes : 2 * c->n_experts_used * expert_slot_bytes_range(m, layer_begin, layer_end)) + EXPERT_MARGIN + KV_HEADROOM;
         const size_t layer = padded(layer_floats * sizeof(float));
-        if (m->gpu_kv_layers >= 0) {
-            kv_layers = (size_t)m->gpu_kv_layers < c->n_layers ? (size_t)m->gpu_kv_layers : c->n_layers;
+        if (kv_layers_override >= 0) {
+            kv_layers = (size_t)kv_layers_override < n_local ? (size_t)kv_layers_override : n_local;
         } else {
-            while (kv_layers > 0 && total + 2 * kv_layers * layer + (kv_layers < c->n_layers ? 2 * layer : 0) + experts > free_b) kv_layers--;
+            while (kv_layers > 0 && total + 2 * kv_layers * layer + (kv_layers < n_local ? 2 * layer : 0) + experts > eff_free) kv_layers--;
         }
     }
     g->kv_layers = (int)kv_layers;
     const size_t cache_floats = kv_layers * layer_floats;
-    const bool staged = kv_layers < c->n_layers;
+    const bool staged = kv_layers < n_local;
     total += 2 * padded(cache_floats * sizeof(float));
     if (staged) total += 2 * padded(layer_floats * sizeof(float));
 
     e = cudaMalloc(&g->arena, total);
     if (e != cudaSuccess) {
         size_t free_b = 0, total_b = 0;
-        cudaGetLastError(); /* clear the allocation error before asking */
+        cudaGetLastError();
         cudaMemGetInfo(&free_b, &total_b);
         fail(err, err_len, "the model needs %.1f MiB on %s, and %.1f MiB of its %.1f MiB are free (%s); a smaller --ctx or --parallel needs less",
              total / 1048576.0, g->name, free_b / 1048576.0, total_b / 1048576.0, cudaGetErrorName(e));
         g->arena = NULL;
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
 
@@ -5217,7 +5343,6 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
     bool ok = true;
 #define UPLOAD(dst, src, bytes) \
     (ok && (e = cudaMemcpy((void*)(dst), (src), (bytes), cudaMemcpyHostToDevice)) == cudaSuccess)
-    /* A matrix keeps its stored dtype on the device. */
 #define UPLOAD_MATRIX(dm, hm)                                                                   \
     do {                                                                                        \
         (dm).rows = (int)(hm).rows;                                                             \
@@ -5233,9 +5358,9 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         ok = UPLOAD(d_, (src), (n) * sizeof(float));                                            \
     } while (0)
 
-    for (size_t l = 0; ok && l < c->n_layers; l++) {
-        const vitna_llama_layer_t* L = &m->layers[l];
-        dlayer_t* D = &g->layers[l];
+    for (size_t ll = 0; ok && ll < n_local; ll++) {
+        const vitna_llama_layer_t* L = &m->layers[layer_begin + ll];
+        dlayer_t* D = &g->layers[ll];
         UPLOAD_MATRIX(D->q, L->q);
         UPLOAD_MATRIX(D->k, L->k);
         UPLOAD_MATRIX(D->v, L->v);
@@ -5256,13 +5381,15 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
             UPLOAD_FLOATS(D->k_norm, L->k_norm, c->qk_norm_per_head ? c->head_dim : kv_dim);
         }
     }
-    UPLOAD_MATRIX(g->embed, m->embed);
-    if (tied) {
-        g->lm_head = g->embed;
-    } else {
-        UPLOAD_MATRIX(g->lm_head, m->lm_head);
+    if (holds_embed) UPLOAD_MATRIX(g->embed, m->embed);
+    if (holds_head) {
+        if (tied && holds_embed) {
+            g->lm_head = g->embed;
+        } else {
+            UPLOAD_MATRIX(g->lm_head, m->lm_head);
+        }
+        UPLOAD_FLOATS(g->final_norm, m->final_norm, c->hidden);
     }
-    UPLOAD_FLOATS(g->final_norm, m->final_norm, c->hidden);
     UPLOAD_FLOATS(g->cos_t, cos_tab, m->ctx * half);
     UPLOAD_FLOATS(g->sin_t, sin_tab, m->ctx * half);
 #undef UPLOAD_FLOATS
@@ -5285,7 +5412,7 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         g->q = (float*)carve(&cv, q_dim * sizeof(float));
         g->att = (float*)carve(&cv, q_dim * sizeof(float));
         g->act = (float*)carve(&cv, c->intermediate * sizeof(float));
-        g->logits = (float*)carve(&cv, c->vocab * sizeof(float));
+        if (holds_head) g->logits = (float*)carve(&cv, c->vocab * sizeof(float));
         g->part_m = (float*)carve(&cv, slices * sizeof(float));
         g->part_l = (float*)carve(&cv, slices * sizeof(float));
         g->part_o = (float*)carve(&cv, slices * c->head_dim * sizeof(float));
@@ -5298,8 +5425,8 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
             g->p_att = (float*)carve(&cv, P * q_dim * sizeof(float));
             g->p_gate = (float*)carve(&cv, P * c->intermediate * sizeof(float));
             g->p_up = (float*)carve(&cv, P * c->intermediate * sizeof(float));
-            g->p_logits = (float*)carve(&cv, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
-            g->p_tokens = (int32_t*)carve(&cv, m->ctx * sizeof(int32_t));
+            if (holds_head) g->p_logits = (float*)carve(&cv, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
+            if (holds_embed) g->p_tokens = (int32_t*)carve(&cv, m->ctx * sizeof(int32_t));
         }
         if (g->moe) {
             g->k_raw = (float*)carve(&cv, kv_dim * sizeof(float));
@@ -5318,7 +5445,7 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
             g->r_kraw = (float*)carve(&cv, (size_t)MOE_ROWS * kv_dim * sizeof(float));
             g->r_act = (float*)carve(&cv, (size_t)MOE_ROWS * c->intermediate * sizeof(float));
             g->r_router = (float*)carve(&cv, (size_t)2 * MOE_ROWS * c->n_experts * sizeof(float));
-            g->r_logits = (float*)carve(&cv, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
+            if (holds_head) g->r_logits = (float*)carve(&cv, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
             g->r_idx = (int32_t*)carve(&cv, (size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t));
             g->r_w = (float*)carve(&cv, (size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
             if (g->fast) {
@@ -5332,18 +5459,15 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
                 g->d_q8_act = (unsigned char*)carve(&cv, c->n_experts_used * q8_1_shared_bytes((int)c->intermediate));
             }
         }
-        /* A position is always written before it is read; zeros make a mistake there repeatable. */
         e = cudaMemset(g->k_cache, 0, 2 * padded(cache_floats * sizeof(float)));
-        /* Attention counts finished slices up from zero, and leaves the count at zero. */
+        if (e == cudaSuccess) e = cudaMemset(g->x, 0, c->hidden * sizeof(float));
         if (e == cudaSuccess) e = cudaMemset(g->done, 0, MULTI_MAX * c->n_kv_heads * sizeof(unsigned int));
-        /* The uploads and the memset ran on the default stream, which the
-         * model's non-blocking stream does not wait for: finish them first. */
         if (e == cudaSuccess) e = cudaDeviceSynchronize();
         ok = e == cudaSuccess;
     }
     if (!ok) {
         fail_cuda(err, err_len, "copying the model to the device failed", e);
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
 
@@ -5354,26 +5478,23 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         g->s_n = (int*)malloc(m->seqs * sizeof(int));
         if (!g->h_rows || !g->s_lo || !g->s_hi || !g->s_n) {
             fail(err, err_len, "out of memory");
-            vitna_cuda_free(g);
+            free_one_shard(g);
             return NULL;
         }
     }
     if (staged) {
-        /* The layers the device has no room for, zeroed as the device's are. */
-        const size_t host_bytes = (c->n_layers - kv_layers) * layer_floats * sizeof(float);
+        const size_t host_bytes = (n_local - kv_layers) * layer_floats * sizeof(float);
         e = cudaHostAlloc((void**)&g->k_host, host_bytes, cudaHostAllocDefault);
         if (e == cudaSuccess) e = cudaHostAlloc((void**)&g->v_host, host_bytes, cudaHostAllocDefault);
         if (e != cudaSuccess) {
             fail(err, err_len, "the key-value cache of %zu layers the GPU has no room for needs %.0f MiB of page-locked memory, which cannot be had (%s)",
-                 c->n_layers - kv_layers, 2.0 * (double)host_bytes / 1048576.0, cudaGetErrorName(e));
-            vitna_cuda_free(g);
+                 n_local - kv_layers, 2.0 * (double)host_bytes / 1048576.0, cudaGetErrorName(e));
+            free_one_shard(g);
             return NULL;
         }
         memset(g->k_host, 0, host_bytes);
         memset(g->v_host, 0, host_bytes);
     }
-    /* --precision fast's attention asks for more shared memory than a block
-     * gets unasked too; without it, a fast pass's attention runs as an exact one's. */
     if (g->fast && (c->head_dim == 128 || c->head_dim == 64)) {
         int optin = 0;
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, g->device) != cudaSuccess) optin = 0;
@@ -5385,9 +5506,6 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         }
         cudaGetLastError();
     }
-    /* attention_long_rows_kernel asks for more shared memory than a block
-     * gets unasked; a device that cannot give it runs those rows a step at a
-     * time, in the same arithmetic. */
     if (long_capable(g)) {
         int optin = 0;
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, g->device) != cudaSuccess) optin = 0;
@@ -5397,35 +5515,28 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
                                    : cudaFuncSetAttribute(attention_long_rows_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)want);
             g->long_rows = e == cudaSuccess;
         }
-        cudaGetLastError(); /* a refusal above is not an error of the model's */
+        cudaGetLastError();
     }
 
-    /* A mixture of experts runs layer by layer, routed in between, so its
-     * forward pass is not captured. */
     if (!g->moe) {
         e = capture(g, enqueue_body, &g->body);
-        if (e == cudaSuccess) e = capture(g, enqueue_head, &g->head);
+        if (e == cudaSuccess && holds_head) e = capture(g, enqueue_head, &g->head);
         if (e != cudaSuccess) {
             fail_cuda(err, err_len, "capturing the forward pass as a CUDA graph failed", e);
-            vitna_cuda_free(g);
+            free_one_shard(g);
             return NULL;
         }
     }
 
-    /* Run the graphs once, at position 0 of the first sequence, so a build
-     * with no code for this GPU fails on load, not at the first token. What
-     * it writes to that position is written again before it is read. A
-     * mixture of experts runs its embedding and head instead, as there are
-     * no experts on the device yet. */
     set_row_kernel<<<1, 1, 0, g->stream>>>(g->rows, 0, 0, 0);
     e = cudaGetLastError();
     if (e == cudaSuccess && g->moe) {
-        LAUNCH(g->embed.dtype, embed_kernel, blocks_for(c->hidden, THREADS), 0, g->stream, g->embed.w, g->rows, g->hidden, g->x);
-        enqueue_head(g);
+        if (holds_embed) LAUNCH(g->embed.dtype, embed_kernel, blocks_for(c->hidden, THREADS), 0, g->stream, g->embed.w, g->rows, g->hidden, g->x);
+        if (holds_head) enqueue_head(g);
         e = cudaGetLastError();
     }
     if (e == cudaSuccess && !g->moe) e = cudaGraphLaunch(g->body, g->stream);
-    if (e == cudaSuccess && !g->moe) e = cudaGraphLaunch(g->head, g->stream);
+    if (e == cudaSuccess && !g->moe && holds_head) e = cudaGraphLaunch(g->head, g->stream);
     if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
     if (e != cudaSuccess) {
         if (e == cudaErrorNoKernelImageForDevice || e == cudaErrorUnsupportedPtxVersion) {
@@ -5433,32 +5544,225 @@ struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* 
         } else {
             fail_cuda(err, err_len, "a first run on the device failed", e);
         }
-        vitna_cuda_free(g);
+        free_one_shard(g);
         return NULL;
     }
-    if (g->moe && !create_experts(g, m, expert_cache_bytes, err, err_len)) {
-        vitna_cuda_free(g);
+    if (g->moe && !create_experts(g, m, expert_cache_bytes, register_host, same_dev_rem, err, err_len)) {
+        free_one_shard(g);
         return NULL;
     }
     return g;
 }
 
+struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab, size_t expert_cache_bytes,
+                                           char* err, size_t err_len) {
+    return vitna_cuda_create_plan(m, cos_tab, sin_tab, expert_cache_bytes, NULL, 0, NULL, err, err_len);
+}
+
+struct vitna_cuda_model* vitna_cuda_create_plan(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab,
+                                                size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                                                const double* split_ratios, char* err, size_t err_len) {
+    const vitna_llama_config_t* c = &m->cfg;
+    if (!vitna_cuda_probe(err, err_len)) return NULL;
+    if (c->head_dim > THREADS || c->head_dim % 4 != 0) {
+        fail(err, err_len, "head_dim %zu is not supported on the GPU: it must be a multiple of 4 and at most %d", c->head_dim, THREADS);
+        return NULL;
+    }
+    if (!check_shapes(m, err, err_len)) return NULL;
+    const size_t q_dim = c->n_heads * c->head_dim;
+    const size_t kv_dim = c->n_kv_heads * c->head_dim;
+    if (!fits_int(c->vocab) || !fits_int(c->hidden) || !fits_int(c->intermediate) || !fits_int(q_dim) ||
+        !fits_int(m->ctx) || !fits_int(c->n_layers) || !fits_int(m->seqs)) {
+        fail(err, err_len, "the model's dimensions are too large for the GPU path");
+        return NULL;
+    }
+
+    int dev_count = 0;
+    cudaError_t e = cudaGetDeviceCount(&dev_count);
+    if (e != cudaSuccess || dev_count < 1) {
+        fail_cuda(err, err_len, "no usable CUDA device", e);
+        return NULL;
+    }
+
+    int ids[VITNA_MAX_GPUS];
+    size_t nd = 0;
+    if (!device_ids || n_devices == 0) {
+        ids[0] = 0;
+        nd = 1;
+    } else {
+        if (n_devices > VITNA_MAX_GPUS) {
+            fail(err, err_len, "too many GPU devices requested (%zu, max %d)", n_devices, VITNA_MAX_GPUS);
+            return NULL;
+        }
+        for (size_t i = 0; i < n_devices; i++) {
+            if (device_ids[i] < 0 || device_ids[i] >= dev_count) {
+                fail(err, err_len, "GPU device %d does not exist (found %d device%s)", device_ids[i], dev_count, dev_count == 1 ? "" : "s");
+                return NULL;
+            }
+            ids[i] = device_ids[i];
+        }
+        nd = n_devices;
+    }
+
+    if (nd == 1) {
+        return create_shard(m, cos_tab, sin_tab, ids[0], 0, c->n_layers, true, true, expert_cache_bytes, m->gpu_kv_layers, true, 1, err, err_len);
+    }
+
+    /* Multi-GPU / multi-shard pipeline-parallel plan (Gate A13). */
+    vitna_gpu_device_spec_t devs[VITNA_MAX_GPUS];
+    memset(devs, 0, sizeof(devs));
+    size_t same_dev_total[VITNA_MAX_GPUS];
+    for (size_t i = 0; i < nd; i++) {
+        size_t cnt = 0;
+        for (size_t j = 0; j < nd; j++) {
+            if (ids[j] == ids[i]) cnt++;
+        }
+        same_dev_total[i] = cnt;
+    }
+    for (size_t i = 0; i < nd; i++) {
+        cudaDeviceProp p;
+        size_t free_b = 0, total_b = 0;
+        e = cudaSetDevice(ids[i]);
+        if (e == cudaSuccess) e = cudaGetDeviceProperties(&p, ids[i]);
+        if (e == cudaSuccess) e = cudaMemGetInfo(&free_b, &total_b);
+        if (e != cudaSuccess) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "cannot query GPU device %d", ids[i]);
+            fail_cuda(err, err_len, msg, e);
+            return NULL;
+        }
+        devs[i].index = ids[i];
+        snprintf(devs[i].name, sizeof(devs[i].name), "%s", p.name);
+        devs[i].total_bytes = total_b / same_dev_total[i];
+        devs[i].free_bytes = free_b / same_dev_total[i];
+    }
+
+    vitna_gpu_model_budget_t budget;
+    memset(&budget, 0, sizeof(budget));
+    budget.n_layers = c->n_layers;
+    budget.embed_bytes = padded(matrix_bytes(&m->embed));
+    budget.head_bytes = padded(matrix_bytes(&m->lm_head)) + padded(c->hidden * sizeof(float));
+    {
+        const vitna_llama_layer_t* L0 = &m->layers[0];
+        const vitna_matrix_t* mats[8] = { &L0->q, &L0->k, &L0->v, &L0->o, &L0->gate, &L0->up, &L0->down, &L0->router };
+        for (int i = 0; i < 8; i++) budget.layer_weights_bytes += padded(matrix_bytes(mats[i]));
+        budget.layer_weights_bytes += 2 * padded(c->hidden * sizeof(float));
+        if (c->qk_norm) {
+            budget.layer_weights_bytes += c->qk_norm_per_head ? 2 * padded(c->head_dim * sizeof(float))
+                                                              : padded(q_dim * sizeof(float)) + padded(kv_dim * sizeof(float));
+        }
+    }
+    budget.layer_kv_bytes = 2 * padded(m->seqs * m->ctx * kv_dim * sizeof(float));
+    if (c->n_experts) {
+        budget.expert_bytes_per_layer = c->n_experts * expert_slot_bytes_range(m, 0, c->n_layers);
+    }
+    budget.reserve_bytes = EXPERT_MARGIN;
+
+    vitna_gpu_split_plan_t plan;
+    if (!vitna_gpu_plan_split(devs, nd, &budget, split_ratios, &plan)) {
+        if (c->n_experts && plan.n_shards > 0) {
+            /* MoE supports Gate A10 host KV staging: retry planning with KV staged as needed. */
+            budget.layer_kv_bytes = 0;
+            if (!vitna_gpu_plan_split(devs, nd, &budget, split_ratios, &plan)) {
+                fail(err, err_len, "%s", plan.reason);
+                return NULL;
+            }
+        } else {
+            fail(err, err_len, "%s", plan.reason);
+            return NULL;
+        }
+    }
+
+    struct vitna_cuda_model* root = NULL;
+    for (size_t s = 0; s < plan.n_shards; s++) {
+        const vitna_gpu_shard_t* sh_plan = &plan.shards[s];
+        const size_t sh_layers = sh_plan->layer_end - sh_plan->layer_begin;
+        int sh_kv_override = -1;
+        if (m->gpu_kv_layers >= 0) {
+            if ((size_t)m->gpu_kv_layers <= sh_plan->layer_begin) sh_kv_override = 0;
+            else if ((size_t)m->gpu_kv_layers >= sh_plan->layer_end) sh_kv_override = (int)sh_layers;
+            else sh_kv_override = (int)((size_t)m->gpu_kv_layers - sh_plan->layer_begin);
+        }
+        size_t sh_ec_bytes = 0;
+        if (expert_cache_bytes > 0) {
+            sh_ec_bytes = (expert_cache_bytes * sh_layers + c->n_layers - 1) / c->n_layers;
+        }
+        size_t same_dev_rem = 0;
+        for (size_t j = s; j < plan.n_shards; j++) {
+            if (plan.shards[j].device_index == sh_plan->device_index) same_dev_rem++;
+        }
+        struct vitna_cuda_model* sh = create_shard(m, cos_tab, sin_tab, sh_plan->device_index, sh_plan->layer_begin, sh_plan->layer_end,
+                                                   sh_plan->holds_embed, sh_plan->holds_head, sh_ec_bytes, sh_kv_override, s == 0, same_dev_rem,
+                                                   err, err_len);
+        if (!sh) {
+            vitna_cuda_free(root);
+            return NULL;
+        }
+        if (s == 0) {
+            root = sh;
+            root->n_shards = (int)plan.n_shards;
+            root->split_plan = plan;
+        }
+        root->shards[s] = sh;
+        if (s > 0 && root->moe && !sh->ec.static_resident) {
+            sh->ec.pinned = root->ec.pinned;
+        }
+    }
+
+    /* Probe P2P between adjacent shards; same physical device uses direct D2D copy. */
+    for (int s = 0; s + 1 < root->n_shards; s++) {
+        const int a = root->shards[s]->device;
+        const int b = root->shards[s + 1]->device;
+        if (a == b) {
+            root->peer_ok[s] = true;
+            continue;
+        }
+        int can_ab = 0, can_ba = 0;
+        if (cudaDeviceCanAccessPeer(&can_ab, a, b) == cudaSuccess && can_ab &&
+            cudaDeviceCanAccessPeer(&can_ba, b, a) == cudaSuccess && can_ba) {
+            cudaError_t ea = cudaSetDevice(a);
+            if (ea == cudaSuccess) ea = cudaDeviceEnablePeerAccess(b, 0);
+            if (ea == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); ea = cudaSuccess; }
+            cudaError_t eb = cudaSetDevice(b);
+            if (eb == cudaSuccess) eb = cudaDeviceEnablePeerAccess(a, 0);
+            if (eb == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); eb = cudaSuccess; }
+            root->peer_ok[s] = (ea == cudaSuccess && eb == cudaSuccess);
+        } else {
+            cudaGetLastError();
+            root->peer_ok[s] = false;
+        }
+    }
+    vitna_gpu_plan_format(&plan, root->name, sizeof(root->name));
+    return root;
+}
+
 bool vitna_cuda_step(struct vitna_cuda_model* g, size_t seq, int32_t token, size_t pos, float* logits, char* err, size_t err_len) {
     if (g->moe) return fail(err, err_len, "a mixture of experts runs a layer at a time, routed in between (vitna_cuda_moe_route)");
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-
-    set_row_kernel<<<1, 1, 0, g->stream>>>(g->rows, token, (int)pos, (int)seq);
-    e = cudaGetLastError();
-    if (e == cudaSuccess) e = cudaGraphLaunch(g->body, g->stream);
-    if (e == cudaSuccess && logits) e = cudaGraphLaunch(g->head, g->stream);
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    cudaError_t e = cudaSuccess;
+    for (int s = 0; s < ns && e == cudaSuccess; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if (s > 0) {
+            e = transfer_hidden(g, s, sh->x, g->shards[s - 1]->x, (size_t)sh->hidden * sizeof(float));
+            if (e != cudaSuccess) break;
+        } else {
+            e = cudaSetDevice(sh->device);
+            if (e != cudaSuccess) break;
+        }
+        set_row_kernel<<<1, 1, 0, sh->stream>>>(sh->rows, token, (int)pos, (int)seq);
+        e = cudaGetLastError();
+        if (e == cudaSuccess) e = cudaGraphLaunch(sh->body, sh->stream);
+        if (e == cudaSuccess && s == ns - 1 && logits) e = cudaGraphLaunch(sh->head, sh->stream);
+    }
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass could not be launched", e);
     if (logits) {
-        const size_t bytes = (size_t)g->vocab * sizeof(float);
-        e = cudaMemcpyAsync(g->host_logits, g->logits, bytes, cudaMemcpyDeviceToHost, g->stream);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
+        struct vitna_cuda_model* tail = last_shard(g);
+        const size_t bytes = (size_t)tail->vocab * sizeof(float);
+        e = cudaSetDevice(tail->device);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(tail->host_logits, tail->logits, bytes, cudaMemcpyDeviceToHost, tail->stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
         if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-        memcpy(logits, g->host_logits, bytes);
+        memcpy(logits, tail->host_logits, bytes);
     }
     return true;
 }
@@ -5486,6 +5790,8 @@ size_t vitna_cuda_prompt_min(const struct vitna_cuda_model* g) {
 bool vitna_cuda_steps(struct vitna_cuda_model* g, size_t seq, const int32_t* tokens, size_t count, size_t pos, float* logits, size_t rows,
                       char* err, size_t err_len) {
     if (!g->prompt) return fail(err, err_len, "this model's prompts cannot run many tokens at once on the GPU");
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    struct vitna_cuda_model* tail = last_shard(g);
     cudaError_t e = cudaSetDevice(g->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
     if (!logits) rows = 0;
@@ -5495,32 +5801,42 @@ bool vitna_cuda_steps(struct vitna_cuda_model* g, size_t seq, const int32_t* tok
     e = cudaMemcpyAsync(g->p_tokens, tokens, count * sizeof(int32_t), cudaMemcpyHostToDevice, g->stream);
     int T = 0;
     for (size_t c0 = 0; e == cudaSuccess && c0 < count; c0 += (size_t)T) {
-        /* Chunks of g->prefill tokens, but no chunk of FEW_TOKENS or fewer
-         * after one: those go through gemm_few_kernel, whose sums round
-         * differently, so a prompt split anywhere into pieces of more than
-         * FEW_TOKENS runs exactly as it does in one call
-         * (vitna_cuda_prompt_piece_min). The chunk before such a remainder
-         * leaves FEW_TOKENS + 1 for the last. */
         const size_t rest = count - c0;
         size_t t = rest < g->prefill ? rest : g->prefill;
         if (rest > t && rest - t <= FEW_TOKENS) t = rest - (FEW_TOKENS + 1);
         T = (int)t;
-        enqueue_chunk(g, (int)seq, c0, (int)(pos + c0), T);
-        e = cudaGetLastError();
+        for (int s = 0; e == cudaSuccess && s < ns; s++) {
+            struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+            if (s > 0) {
+                e = transfer_hidden(g, s, sh->p_x, g->shards[s - 1]->p_x, (size_t)T * (size_t)sh->hidden * sizeof(float));
+                if (e != cudaSuccess) break;
+            } else {
+                e = cudaSetDevice(sh->device);
+                if (e != cudaSuccess) break;
+            }
+            enqueue_chunk(sh, (int)seq, c0, (int)(pos + c0), T);
+            e = cudaGetLastError();
+        }
         /* The wanted logits among this chunk's rows, when more than the last are wanted. */
-        for (size_t r = first > c0 ? first : c0; e == cudaSuccess && rows > 1 && r < c0 + T; r += LOGIT_ROWS) {
-            const size_t n = c0 + T - r < LOGIT_ROWS ? c0 + T - r : LOGIT_ROWS;
-            e = logits_rows(g, g->p_x + (r - c0) * g->hidden, (int)n, logits + (r - first) * g->vocab);
+        if (e == cudaSuccess && rows > 1) {
+            e = cudaSetDevice(tail->device);
+            for (size_t r = first > c0 ? first : c0; e == cudaSuccess && r < c0 + T; r += LOGIT_ROWS) {
+                const size_t n = c0 + T - r < LOGIT_ROWS ? c0 + T - r : LOGIT_ROWS;
+                e = logits_rows(tail, tail->p_x + (r - c0) * tail->hidden, (int)n, logits + (r - first) * tail->vocab);
+            }
         }
     }
     /* The next token's logits alone come from the head a step uses, on the last row. */
     if (e == cudaSuccess && rows == 1) {
-        const size_t bytes = (size_t)g->vocab * sizeof(float);
-        enqueue_head_of(g, g->p_x + (size_t)(T - 1) * g->hidden);
-        e = cudaGetLastError();
-        if (e == cudaSuccess) e = cudaMemcpyAsync(g->host_logits, g->logits, bytes, cudaMemcpyDeviceToHost, g->stream);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
-        if (e == cudaSuccess) memcpy(logits, g->host_logits, bytes);
+        const size_t bytes = (size_t)tail->vocab * sizeof(float);
+        e = cudaSetDevice(tail->device);
+        if (e == cudaSuccess) {
+            enqueue_head_of(tail, tail->p_x + (size_t)(T - 1) * tail->hidden);
+            e = cudaGetLastError();
+        }
+        if (e == cudaSuccess) e = cudaMemcpyAsync(tail->host_logits, tail->logits, bytes, cudaMemcpyDeviceToHost, tail->stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
+        if (e == cudaSuccess) memcpy(logits, tail->host_logits, bytes);
     }
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
     return true;
@@ -5535,22 +5851,32 @@ size_t vitna_cuda_exact_max(const struct vitna_cuda_model* g) {
 bool vitna_cuda_rows(struct vitna_cuda_model* g, const vitna_cuda_row_t* rows, size_t count, float* const* logits, char* err,
                      size_t err_len) {
     if (count < 1 || count > (size_t)g->multi_max) return fail(err, err_len, "%zu rows at once is more than this model takes (%d)", count, g->multi_max);
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-    if (!g->multi[count]) {
-        g->capture_T = (int)count;
-        e = capture(g, enqueue_multi, &g->multi[count]);
-        if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing several steps as a CUDA graph failed", e);
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    cudaError_t e = cudaSuccess;
+    for (int s = 0; s < ns && e == cudaSuccess; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        e = cudaSetDevice(sh->device);
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+        if (!sh->multi[count]) {
+            sh->capture_T = (int)count;
+            e = capture(sh, enqueue_multi, &sh->multi[count]);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing several steps as a CUDA graph failed", e);
+        }
+        if (s > 0) {
+            e = transfer_hidden(g, s, sh->p_x, g->shards[s - 1]->p_x, count * (size_t)sh->hidden * sizeof(float));
+            if (e != cudaSuccess) break;
+        }
+        e = cudaMemcpyAsync(sh->rows, rows, count * sizeof(row_t), cudaMemcpyHostToDevice, sh->stream);
+        if (e == cudaSuccess) e = cudaGraphLaunch(sh->multi[count], sh->stream);
     }
-    const size_t bytes = count * g->vocab * sizeof(float);
-    /* From pageable memory, so rows may change as soon as this returns. */
-    e = cudaMemcpyAsync(g->rows, rows, count * sizeof(row_t), cudaMemcpyHostToDevice, g->stream);
-    if (e == cudaSuccess) e = cudaGraphLaunch(g->multi[count], g->stream);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(g->host_multi, g->p_logits, bytes, cudaMemcpyDeviceToHost, g->stream);
-    if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
+    struct vitna_cuda_model* tail = last_shard(g);
+    const size_t bytes = count * tail->vocab * sizeof(float);
+    if (e == cudaSuccess) e = cudaSetDevice(tail->device);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(tail->host_multi, tail->p_logits, bytes, cudaMemcpyDeviceToHost, tail->stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
     for (size_t i = 0; i < count; i++) {
-        if (logits[i]) memcpy(logits[i], g->host_multi + i * g->vocab, g->vocab * sizeof(float));
+        if (logits[i]) memcpy(logits[i], tail->host_multi + i * tail->vocab, tail->vocab * sizeof(float));
     }
     return true;
 }
@@ -5629,14 +5955,15 @@ static cudaError_t fill(expert_cache_t* c, int s, uint32_t place, const vitna_ex
     if (e == cudaSuccess) e = cudaEventRecord(x->filled, c->copy);
     c->copies++;
     if (c->stream) {
+        uint32_t gplace = place + c->place_base;
         if (e == cudaSuccess && c->p_len == PENDING_MAX) e = drain(c, PENDING_MAX - 1);
         pending_t* p = &c->pending[(c->p_head + c->p_len) % PENDING_MAX];
         if (e == cudaSuccess) e = cudaEventRecord(p->done, c->copy);
         if (e == cudaSuccess) {
-            p->place = place;
+            p->place = gplace;
             c->p_len++;
         } else {
-            vitna_expert_stream_release(c->stream, &place, 1);
+            vitna_expert_stream_release(c->stream, &gplace, 1);
         }
     }
     if (e != cudaSuccess) {
@@ -5649,39 +5976,50 @@ static cudaError_t fill(expert_cache_t* c, int s, uint32_t place, const vitna_ex
 
 bool vitna_cuda_moe_route(struct vitna_cuda_model* g, size_t seq, int32_t token, size_t pos, size_t layer, float* logits, float* next,
                           char* err, size_t err_len) {
-    if (!g->moe || layer >= (size_t)g->n_layers || (next && layer + 1 >= (size_t)g->n_layers)) {
+    if (!g->moe || layer >= (size_t)g->total_layers || (next && layer + 1 >= (size_t)g->total_layers)) {
         return fail(err, err_len, "layer %zu of this model cannot be routed", layer);
     }
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-    const cudaStream_t s = g->stream;
-    const int H = g->hidden, E = g->n_experts, l = (int)layer;
+    const int si = shard_index_for_layer(g, layer);
+    if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", layer);
+    struct vitna_cuda_model* sh = g->shards[si] ? g->shards[si] : g;
+    const int l = (int)layer - sh->layer_begin;
+    cudaError_t e = cudaSuccess;
+    if (l == 0 && si > 0) {
+        e = transfer_hidden(g, si, sh->x, g->shards[si - 1]->x, (size_t)sh->hidden * sizeof(float));
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "transferring hidden state between GPUs failed", e);
+    } else {
+        e = cudaSetDevice(sh->device);
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+    }
+    const cudaStream_t s = sh->stream;
+    const int H = sh->hidden, E = sh->n_experts;
     if (l == 0) {
-        set_row_kernel<<<1, 1, 0, s>>>(g->rows, token, (int)pos, (int)seq);
-        LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)H, THREADS), 0, s, g->embed.w, g->rows, H, g->x);
+        set_row_kernel<<<1, 1, 0, s>>>(sh->rows, token, (int)pos, (int)seq);
+        if (sh->holds_embed) {
+            LAUNCH(sh->embed.dtype, embed_kernel, blocks_for((size_t)H, THREADS), 0, s, sh->embed.w, sh->rows, H, sh->x);
+        }
     }
     const row_t row = { token, (int32_t)pos, (int32_t)seq };
-    e = stage_kv(g, l, &row, 1, true);
+    e = stage_kv(sh, l, &row, 1, true);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied to the device", e);
-    enqueue_attention(g, l, (int)pos + 1);
-    e = stage_kv(g, l, &row, 1, false);
+    enqueue_attention(sh, l, (int)pos + 1);
+    e = stage_kv(sh, l, &row, 1, false);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied back from the device", e);
-    const dlayer_t* L = &g->layers[l];
-    const dlayer_t* N = next ? &g->layers[l + 1] : L;
-    LAUNCH(L->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), next ? 2 : 1), (size_t)H * sizeof(float), s, g->x, L->mlp_norm,
-           L->router.w, N->mlp_norm, N->router.w, g->eps, g->router_out, H, E);
-    /* The CPU, running the experts the device lacks, takes the residual as
-     * the experts' kernels normalize it, which norm_out_kernel computes the
-     * same way, block for block. */
-    if (g->cpu) norm_out_kernel<<<1, THREADS, (size_t)H * sizeof(float), s>>>(g->x, L->mlp_norm, g->eps, g->moe_xs, H);
+    const bool local_next = next != NULL && (l + 1 < sh->n_layers);
+    const dlayer_t* L = &sh->layers[l];
+    const dlayer_t* N = local_next ? &sh->layers[l + 1] : L;
+    LAUNCH(L->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), local_next ? 2 : 1), (size_t)H * sizeof(float), s, sh->x, L->mlp_norm,
+           L->router.w, N->mlp_norm, N->router.w, sh->eps, sh->router_out, H, E);
+    if (sh->cpu) norm_out_kernel<<<1, THREADS, (size_t)H * sizeof(float), s>>>(sh->x, L->mlp_norm, sh->eps, sh->moe_xs, H);
     e = cudaGetLastError();
-    const size_t n = (next ? 2 : 1) * (size_t)E;
-    if (e == cudaSuccess) e = cudaMemcpyAsync(g->host_router, g->router_out, n * sizeof(float), cudaMemcpyDeviceToHost, s);
-    if (e == cudaSuccess && g->cpu) e = cudaMemcpyAsync(g->host_xs, g->moe_xs, (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, s);
+    const size_t n = (local_next ? 2 : 1) * (size_t)E;
+    if (e == cudaSuccess) e = cudaMemcpyAsync(sh->host_router, sh->router_out, n * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (e == cudaSuccess && sh->cpu) e = cudaMemcpyAsync(sh->host_xs, sh->moe_xs, (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-    memcpy(logits, g->host_router, (size_t)E * sizeof(float));
-    if (next) memcpy(next, g->host_router + E, (size_t)E * sizeof(float));
+    memcpy(logits, sh->host_router, (size_t)E * sizeof(float));
+    if (local_next) memcpy(next, sh->host_router + E, (size_t)E * sizeof(float));
+    else if (next) memset(next, 0, (size_t)E * sizeof(float));
     return true;
 }
 
@@ -5851,13 +6189,16 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
     /* Where those it lacks are: held in the expert stream, read from the
      * drive where it lacks them too, or in the mapped checkpoint. */
     vitna_expert_data_t data[EXPERTS_MAX];
+    uint32_t g_miss[EXPERTS_MAX], g_lacking[EXPERTS_MAX];
+    for (int j = 0; j < n_miss; j++) g_miss[j] = miss_place[j] + c->place_base;
+    for (size_t j = 0; j < n_lacking; j++) g_lacking[j] = lacking[j] + c->place_base;
     if (ok && n_miss && c->stream) {
         e = drain(c, c->p_max);
         ok = e == cudaSuccess;
         if (ok) {
-            vitna_expert_stream_hold(c->stream, miss_place, (size_t)n_miss);
-            if (n_lacking) vitna_expert_stream_prefetch(c->stream, lacking, n_lacking);
-            if (!vitna_expert_stream_wait(c->stream, miss_place, (size_t)n_miss, data)) {
+            vitna_expert_stream_hold(c->stream, g_miss, (size_t)n_miss);
+            if (n_lacking) vitna_expert_stream_prefetch(c->stream, g_lacking, n_lacking);
+            if (!vitna_expert_stream_wait(c->stream, g_miss, (size_t)n_miss, data)) {
                 for (int i = 0; i < n_held; i++) c->slots[held[i]].held = false;
                 return fail(err, err_len, "reading an expert from the drive failed");
             }
@@ -5867,7 +6208,7 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
             for (int p = 0; p < 3; p++) data[j].part[p] = c->parts[(size_t)miss_place[j] * 3 + p];
         }
     } else if (ok && c->stream && n_lacking) {
-        vitna_expert_stream_prefetch(c->stream, lacking, n_lacking);
+        vitna_expert_stream_prefetch(c->stream, g_lacking, n_lacking);
     }
     const bool stream_held = ok && n_miss && c->stream;
 
@@ -5899,7 +6240,7 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
     /* After a failure, the bus's share not yet given to a copy (a fill that
      * fails lets go of its own) is held for nothing. */
     for (int r = j; !ok && stream_held && r < n_miss; r++) {
-        if (!on_cpu[r]) vitna_expert_stream_release(c->stream, &miss_place[r], 1);
+        if (!on_cpu[r]) vitna_expert_stream_release(c->stream, &g_miss[r], 1);
     }
     if (ok && copied && !c->copy_timed) {
         e = cudaEventRecord(c->copy_t1, c->copy);
@@ -5945,16 +6286,17 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
     /* The guess, copied as vitna_cuda_moe_experts copies it, behind this layer's copies. */
     for (size_t j = 0; ok && guess && j < (k + 1) / 2; j++) {
         uint32_t place = next_places[j];
+        uint32_t gplace = place + c->place_base;
         if (c->where[place] >= 0) continue;
         vitna_expert_data_t d;
         if (c->stream) {
-            if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, place, &d)) continue;
+            if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, gplace, &d)) continue;
         } else {
             for (int p = 0; p < 3; p++) d.part[p] = c->parts[(size_t)place * 3 + p];
         }
         const int s = free_slot(c);
         if (s < 0) {
-            if (c->stream) vitna_expert_stream_release(c->stream, &place, 1);
+            if (c->stream) vitna_expert_stream_release(c->stream, &gplace, 1);
             break;
         }
         e = fill(c, s, place, &d, true);
@@ -5974,7 +6316,7 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
         jobs[n_run].up = data[j].part[1];
         jobs[n_run].down = data[j].part[2];
         jobs[n_run].y = g->host_y + (size_t)n_run * H;
-        cpu_place[n_run] = miss_place[j];
+        cpu_place[n_run] = g_miss[j];
         cpu_at[n_run++] = miss_at[j];
     }
     if (ok && n_run) {
@@ -6008,15 +6350,19 @@ static bool moe_experts_split(struct vitna_cuda_model* g, size_t layer, const in
     return true;
 }
 
-bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int32_t* ids, const float* weights, size_t k,
+bool vitna_cuda_moe_experts(struct vitna_cuda_model* root, size_t global_layer, const int32_t* ids, const float* weights, size_t k,
                             const int32_t* guess, char* err, size_t err_len) {
+    if (!root->moe || global_layer >= (size_t)root->total_layers || k < 1 || k > (size_t)root->n_used ||
+        (guess && global_layer + 1 >= (size_t)root->total_layers)) {
+        return fail(err, err_len, "%zu experts of layer %zu cannot be run", k, global_layer);
+    }
+    const int si = shard_index_for_layer(root, global_layer);
+    if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", global_layer);
+    struct vitna_cuda_model* g = root->shards[si] ? root->shards[si] : root;
+    const size_t layer = global_layer - (size_t)g->layer_begin;
+    if (guess && layer + 1 >= (size_t)g->n_layers) guess = NULL; /* next layer lives on the next GPU shard */
     expert_cache_t* c = &g->ec;
     const size_t E = (size_t)g->n_experts;
-    /* moe_act holds n_used experts' activations, and the cache's slots are
-     * at least twice n_used, so that this layer's and its guess fit. */
-    if (!g->moe || layer >= (size_t)g->n_layers || k < 1 || k > (size_t)g->n_used || (guess && layer + 1 >= (size_t)g->n_layers)) {
-        return fail(err, err_len, "%zu experts of layer %zu cannot be run", k, layer);
-    }
     cudaError_t e = cudaSetDevice(g->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
     if (c->static_resident) {
@@ -6100,15 +6446,18 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
      * stream lacks them too: hold, start reading the guess there as the
      * CPU path does, then wait. */
     bool ok = true;
+    uint32_t g_missing[EXPERTS_MAX], g_lacking[EXPERTS_MAX];
+    for (int j = 0; j < n_missing; j++) g_missing[j] = missing[j] + c->place_base;
+    for (size_t j = 0; j < n_lacking; j++) g_lacking[j] = lacking[j] + c->place_base;
     if (n_missing) {
         vitna_expert_data_t data[EXPERTS_MAX];
         if (c->stream) {
             e = drain(c, c->p_max);
             ok = e == cudaSuccess;
             if (ok) {
-                vitna_expert_stream_hold(c->stream, missing, (size_t)n_missing);
-                if (n_lacking) vitna_expert_stream_prefetch(c->stream, lacking, n_lacking);
-                if (!vitna_expert_stream_wait(c->stream, missing, (size_t)n_missing, data)) {
+                vitna_expert_stream_hold(c->stream, g_missing, (size_t)n_missing);
+                if (n_lacking) vitna_expert_stream_prefetch(c->stream, g_lacking, n_lacking);
+                if (!vitna_expert_stream_wait(c->stream, g_missing, (size_t)n_missing, data)) {
                     for (int i = 0; i < n_held; i++) c->slots[held[i]].held = false;
                     return fail(err, err_len, "reading an expert from the drive failed");
                 }
@@ -6125,10 +6474,10 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
             ok = e == cudaSuccess;
             held[n_held++] = s;
             slot_of[miss_at[j]] = s;
-            if (!ok && c->stream) vitna_expert_stream_release(c->stream, missing + j + 1, (size_t)(n_missing - j - 1));
+            if (!ok && c->stream) vitna_expert_stream_release(c->stream, g_missing + j + 1, (size_t)(n_missing - j - 1));
         }
     } else if (c->stream && n_lacking) {
-        vitna_expert_stream_prefetch(c->stream, lacking, n_lacking);
+        vitna_expert_stream_prefetch(c->stream, g_lacking, n_lacking);
     }
 
     /* The layer's kernels, after the copies into their slots. */
@@ -6172,16 +6521,17 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
      * eight, 16.0 and 39.9 copying six, and 18.0 and 43.5 copying none. */
     for (size_t j = 0; ok && guess && j < (k + 1) / 2; j++) {
         uint32_t place = next_places[j];
+        uint32_t gplace = place + c->place_base;
         if (c->where[place] >= 0) continue;
         vitna_expert_data_t d;
         if (c->stream) {
-            if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, place, &d)) continue;
+            if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, gplace, &d)) continue;
         } else {
             for (int p = 0; p < 3; p++) d.part[p] = c->parts[(size_t)place * 3 + p];
         }
         const int s = free_slot(c);
         if (s < 0) {
-            if (c->stream) vitna_expert_stream_release(c->stream, &place, 1);
+            if (c->stream) vitna_expert_stream_release(c->stream, &gplace, 1);
             break;
         }
         e = fill(c, s, place, &d, true);
@@ -6195,72 +6545,91 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* g, size_t layer, const int3
 }
 
 bool vitna_cuda_moe_head(struct vitna_cuda_model* g, float* logits, char* err, size_t err_len) {
-    cudaError_t e = cudaSetDevice(g->device);
+    struct vitna_cuda_model* tail = last_shard(g);
+    cudaError_t e = cudaSetDevice(tail->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-    enqueue_head(g);
+    enqueue_head(tail);
     e = cudaGetLastError();
-    const size_t bytes = (size_t)g->vocab * sizeof(float);
-    if (e == cudaSuccess) e = cudaMemcpyAsync(g->host_logits, g->logits, bytes, cudaMemcpyDeviceToHost, g->stream);
-    if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
+    const size_t bytes = (size_t)tail->vocab * sizeof(float);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(tail->host_logits, tail->logits, bytes, cudaMemcpyDeviceToHost, tail->stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-    memcpy(logits, g->host_logits, bytes);
+    memcpy(logits, tail->host_logits, bytes);
     return true;
 }
 
 bool vitna_cuda_moe_static_resident(const struct vitna_cuda_model* g) {
-    return g && g->moe && g->ec.static_resident;
+    if (!g || !g->moe) return false;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        const struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if (!sh->ec.static_resident) return false;
+    }
+    return true;
 }
 
 bool vitna_cuda_moe_step_static(struct vitna_cuda_model* g, size_t seq, int32_t token, size_t pos, float* logits, char* err, size_t err_len) {
-    if (!g || !g->moe || !g->ec.static_resident) {
+    if (!vitna_cuda_moe_static_resident(g)) {
         return fail(err, err_len, "static-resident MoE step requires all experts resident on the GPU");
     }
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-
-    const cudaStream_t s = g->stream;
-    const bool use_graph = g->kv_layers == g->n_layers && pos + 1 <= (size_t)attention_reach(g);
-    if (use_graph) {
-        if (!g->body) {
-            e = capture(g, enqueue_moe_static_body, &g->body);
-            if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE forward pass failed", e);
-        }
-        if (logits && !g->head) {
-            e = capture(g, enqueue_moe_static_head, &g->head);
-            if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE head failed", e);
-        }
-        set_row_kernel<<<1, 1, 0, s>>>(g->rows, token, (int)pos, (int)seq);
-        e = cudaGetLastError();
-        if (e == cudaSuccess) e = cudaGraphLaunch(g->body, s);
-        if (e == cudaSuccess && logits) e = cudaGraphLaunch(g->head, s);
-    } else {
-        set_row_kernel<<<1, 1, 0, s>>>(g->rows, token, (int)pos, (int)seq);
-        LAUNCH(g->embed.dtype, embed_kernel, blocks_for((size_t)g->hidden, THREADS), 0, s, g->embed.w, g->rows, g->hidden, g->x);
-        e = cudaGetLastError();
-        const row_t row = { token, (int32_t)pos, (int32_t)seq };
-        for (int l = 0; e == cudaSuccess && l < g->n_layers; l++) {
-            e = stage_kv(g, l, &row, 1, true);
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    cudaError_t e = cudaSuccess;
+    for (int si = 0; si < ns && e == cudaSuccess; si++) {
+        struct vitna_cuda_model* sh = g->shards[si] ? g->shards[si] : g;
+        if (si > 0) {
+            e = transfer_hidden(g, si, sh->x, g->shards[si - 1]->x, (size_t)sh->hidden * sizeof(float));
             if (e != cudaSuccess) break;
-            enqueue_moe_static_layer(g, l, (int)pos + 1);
-            e = cudaGetLastError();
+        } else {
+            e = cudaSetDevice(sh->device);
             if (e != cudaSuccess) break;
-            e = stage_kv(g, l, &row, 1, false);
         }
-        if (e == cudaSuccess && logits) {
-            enqueue_moe_static_head(g);
+        const cudaStream_t s = sh->stream;
+        const bool use_graph = sh->kv_layers == sh->n_layers && pos + 1 <= (size_t)attention_reach(sh);
+        if (use_graph) {
+            if (!sh->body) {
+                e = capture(sh, enqueue_moe_static_body, &sh->body);
+                if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE forward pass failed", e);
+            }
+            if (sh->holds_head && logits && !sh->head) {
+                e = capture(sh, enqueue_moe_static_head, &sh->head);
+                if (e != cudaSuccess) return fail_cuda(err, err_len, "capturing the static-resident MoE head failed", e);
+            }
+            set_row_kernel<<<1, 1, 0, s>>>(sh->rows, token, (int)pos, (int)seq);
             e = cudaGetLastError();
+            if (e == cudaSuccess) e = cudaGraphLaunch(sh->body, s);
+            if (e == cudaSuccess && sh->holds_head && logits) e = cudaGraphLaunch(sh->head, s);
+        } else {
+            set_row_kernel<<<1, 1, 0, s>>>(sh->rows, token, (int)pos, (int)seq);
+            if (sh->holds_embed) {
+                LAUNCH(sh->embed.dtype, embed_kernel, blocks_for((size_t)sh->hidden, THREADS), 0, s, sh->embed.w, sh->rows, sh->hidden, sh->x);
+            }
+            e = cudaGetLastError();
+            const row_t row = { token, (int32_t)pos, (int32_t)seq };
+            for (int l = 0; e == cudaSuccess && l < sh->n_layers; l++) {
+                e = stage_kv(sh, l, &row, 1, true);
+                if (e != cudaSuccess) break;
+                enqueue_moe_static_layer(sh, l, (int)pos + 1);
+                e = cudaGetLastError();
+                if (e != cudaSuccess) break;
+                e = stage_kv(sh, l, &row, 1, false);
+            }
+            if (e == cudaSuccess && sh->holds_head && logits) {
+                enqueue_moe_static_head(sh);
+                e = cudaGetLastError();
+            }
         }
+        const uint64_t step_experts = (uint64_t)sh->n_layers * (uint64_t)sh->n_used;
+        sh->ec.acquired += step_experts;
+        sh->ec.hits += step_experts;
     }
 
-    const uint64_t step_experts = (uint64_t)g->n_layers * (uint64_t)g->n_used;
-    g->ec.acquired += step_experts;
-    g->ec.hits += step_experts;
-
     if (e == cudaSuccess && logits) {
-        const size_t bytes = (size_t)g->vocab * sizeof(float);
-        e = cudaMemcpyAsync(g->host_logits, g->logits, bytes, cudaMemcpyDeviceToHost, s);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-        if (e == cudaSuccess) memcpy(logits, g->host_logits, bytes);
+        struct vitna_cuda_model* tail = last_shard(g);
+        const size_t bytes = (size_t)tail->vocab * sizeof(float);
+        e = cudaSetDevice(tail->device);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(tail->host_logits, tail->logits, bytes, cudaMemcpyDeviceToHost, tail->stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
+        if (e == cudaSuccess) memcpy(logits, tail->host_logits, bytes);
     }
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
     return true;
@@ -6270,38 +6639,59 @@ const char* vitna_cuda_moe_report(const struct vitna_cuda_model* g, char* buf, s
     if (len == 0) return buf;
     buf[0] = '\0';
     if (!g || !g->moe) return buf;
-    const expert_cache_t* c = &g->ec;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    int total_kv = 0, total_slots = 0;
+    double cache_mib = 0.0;
+    bool all_static = true, all_pinned = true;
+    uint64_t acquired = 0, hits = 0, in_flight = 0, misses = 0, prefetched = 0, prefetch_used = 0;
+    uint64_t copies = 0, bytes_copied = 0, on_cpu = 0;
+    double cpu_ms = 0.0;
+    for (int s = 0; s < ns; s++) {
+        const struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        const expert_cache_t* c = &sh->ec;
+        total_kv += sh->kv_layers;
+        total_slots += c->n_slots;
+        cache_mib += c->static_resident ? (double)c->static_bytes / 1048576.0
+                                        : (double)c->n_slots * (double)c->slot_bytes / 1048576.0;
+        if (!c->static_resident) all_static = false;
+        if (!c->pinned) all_pinned = false;
+        acquired += c->acquired;
+        hits += c->hits;
+        in_flight += c->in_flight;
+        misses += c->misses;
+        prefetched += c->prefetched;
+        prefetch_used += c->prefetch_used;
+        copies += c->copies;
+        bytes_copied += c->bytes_copied;
+        on_cpu += c->on_cpu;
+        cpu_ms += c->cpu_ms;
+    }
     size_t lead = 0;
-    if (g->kv_layers < g->n_layers) {
-        const double host = 2.0 * (double)(g->n_layers - g->kv_layers) * g->seqs * g->ctx * g->n_kv_heads * g->head_dim * sizeof(float);
-        lead = (size_t)snprintf(buf, len, "the key-value cache: %d of %d layers on the GPU, %d in page-locked host memory (%.0f MiB). ", g->kv_layers,
-                              g->n_layers, g->n_layers - g->kv_layers, host / 1048576.0);
+    if (total_kv < g->total_layers) {
+        const double host = 2.0 * (double)(g->total_layers - total_kv) * g->seqs * g->ctx * g->n_kv_heads * g->head_dim * sizeof(float);
+        lead = (size_t)snprintf(buf, len, "the key-value cache: %d of %d layers on the GPU, %d in page-locked host memory (%.0f MiB). ", total_kv,
+                              g->total_layers, g->total_layers - total_kv, host / 1048576.0);
         if (lead >= len) return buf;
     }
-    const double cache_mib = c->static_resident ? (double)c->static_bytes / 1048576.0
-                                                : (double)c->n_slots * (double)c->slot_bytes / 1048576.0;
-    const char* residency = c->static_resident ? "static-resident" : (c->pinned ? "page-locked" : "pageable");
+    const char* residency = all_static ? "static-resident" : (all_pinned ? "page-locked" : "pageable");
     snprintf(buf + lead, len - lead,
              "experts on the GPU: %d slots, %.0f MiB, copied from %s, %s. %llu acquired: %llu already on the GPU, %llu still being copied "
              "for a guess, %llu copied when asked for. %llu copied for a guess, %llu of those used. %.1f MiB copied in %llu copies",
-             c->n_slots, cache_mib, c->stream ? "the expert cache in memory" : "the mapped checkpoint",
-             residency, (unsigned long long)c->acquired, (unsigned long long)c->hits,
-             (unsigned long long)c->in_flight, (unsigned long long)c->misses, (unsigned long long)c->prefetched,
-             (unsigned long long)c->prefetch_used, (double)c->bytes_copied / 1048576.0, (unsigned long long)c->copies);
+             total_slots, cache_mib, g->ec.stream ? "the expert cache in memory" : "the mapped checkpoint",
+             residency, (unsigned long long)acquired, (unsigned long long)hits,
+             (unsigned long long)in_flight, (unsigned long long)misses, (unsigned long long)prefetched,
+             (unsigned long long)prefetch_used, (double)bytes_copied / 1048576.0, (unsigned long long)copies);
     if (g->cpu) {
-        /* Of the experts counted above as copied when asked for, a step's
-         * CPU share ran there instead; rows copy in all they lack, as
-         * without the CPU. */
         const size_t at = strlen(buf);
         snprintf(buf + at, len - at,
                  ". In steps, %llu of those the GPU lacked ran on the CPU, on %zu threads, in %.0f ms; lately a GiB of experts cost the "
                  "CPU %.0f ms and a copy %.0f ms",
-                 (unsigned long long)c->on_cpu, vitna_pool_threads(g->cpu), c->cpu_ms, c->cpu_ms_b * 1073741824.0, c->copy_ms_b * 1073741824.0);
+                 (unsigned long long)on_cpu, vitna_pool_threads(g->cpu), cpu_ms, g->ec.cpu_ms_b * 1073741824.0, g->ec.copy_ms_b * 1073741824.0);
     }
     return buf;
 }
 
-bool vitna_cuda_cpu_experts(struct vitna_cuda_model* g, size_t threads, char* err, size_t err_len) {
+static bool enable_cpu_experts_one(struct vitna_cuda_model* g, size_t threads, char* err, size_t err_len) {
     if (!g->moe) return fail(err, err_len, "this model has no experts to run on the CPU");
     if (g->cpu) return fail(err, err_len, "the CPU runs experts already");
     if (threads == 0) return fail(err, err_len, "the CPU needs a thread or more to run experts on");
@@ -6332,6 +6722,15 @@ bool vitna_cuda_cpu_experts(struct vitna_cuda_model* g, size_t threads, char* er
         return fail_cuda(err, err_len, "cannot set the CPU up to run experts", e);
     }
     return fail(err, err_len, "cannot start %zu threads to run experts on", threads);
+}
+
+bool vitna_cuda_cpu_experts(struct vitna_cuda_model* g, size_t threads, char* err, size_t err_len) {
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        if (!enable_cpu_experts_one(sh, threads, err, err_len)) return false;
+    }
+    return true;
 }
 
 /* --- A mixture's rows, layer by layer --- */
@@ -6433,55 +6832,74 @@ static void enqueue_rows_attention(const struct vitna_cuda_model* g, int l, int 
 
 bool vitna_cuda_moe_rows_route(struct vitna_cuda_model* g, const vitna_cuda_row_t* rows, size_t n, size_t layer, float* logits, float* next,
                                char* err, size_t err_len) {
-    if (!g->moe || n < 1 || n > MOE_ROWS || layer >= (size_t)g->n_layers || (next && layer + 1 >= (size_t)g->n_layers)) {
+    if (!g->moe || n < 1 || n > MOE_ROWS || layer >= (size_t)g->total_layers || (next && layer + 1 >= (size_t)g->total_layers)) {
         return fail(err, err_len, "%zu rows at layer %zu of this model cannot be routed", n, layer);
     }
     if (layer > 0 && n != (size_t)g->r_n) return fail(err, err_len, "a pass's rows changed between its layers");
-    cudaError_t e = cudaSetDevice(g->device);
-    if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-    const cudaStream_t s = g->stream;
-    const int H = g->hidden, E = g->n_experts, G = g->rows_g, l = (int)layer, nn = (int)n;
-    if (l == 0) {
-        g->r_n = nn;
-        /* From pageable memory, so rows may change as soon as this returns.
-         * The host keeps them too, to plan each layer's attention. */
-        memcpy(g->h_rows, rows, n * sizeof(row_t));
-        e = cudaMemcpyAsync(g->r_rows, rows, n * sizeof(row_t), cudaMemcpyHostToDevice, s);
-        if (e != cudaSuccess) return fail_cuda(err, err_len, "the rows could not be given to the device", e);
-        LAUNCH(g->embed.dtype, embed_multi_kernel, dim3(blocks_for((size_t)H, THREADS), nn), 0, s, g->embed.w, g->r_rows, H, g->r_x);
+    const int si = shard_index_for_layer(g, layer);
+    if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", layer);
+    struct vitna_cuda_model* sh = g->shards[si] ? g->shards[si] : g;
+    const int l = (int)layer - sh->layer_begin;
+    const int H = sh->hidden, E = sh->n_experts, G = sh->rows_g, nn = (int)n;
+    cudaError_t e = cudaSuccess;
+    if (l == 0 && si > 0) {
+        e = transfer_hidden(g, si, sh->r_x, g->shards[si - 1]->r_x, n * (size_t)H * sizeof(float));
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "transferring row hidden states between GPUs failed", e);
+    } else {
+        e = cudaSetDevice(sh->device);
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
     }
-    e = stage_kv(g, l, g->h_rows, nn, true);
+    const cudaStream_t s = sh->stream;
+    if (layer == 0) g->r_n = nn;
+    if (l == 0) {
+        sh->r_n = nn;
+        const row_t* src_rows = (si == 0) ? rows : g->h_rows;
+        memcpy(sh->h_rows, src_rows, n * sizeof(row_t));
+        e = cudaMemcpyAsync(sh->r_rows, src_rows, n * sizeof(row_t), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "the rows could not be given to the device", e);
+        if (sh->holds_embed) {
+            LAUNCH(sh->embed.dtype, embed_multi_kernel, dim3(blocks_for((size_t)H, THREADS), nn), 0, s, sh->embed.w, sh->r_rows, H, sh->r_x);
+        }
+    }
+    e = stage_kv(sh, l, sh->h_rows, nn, true);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied to the device", e);
-    enqueue_rows_attention(g, l, nn);
-    e = stage_kv(g, l, g->h_rows, nn, false);
+    enqueue_rows_attention(sh, l, nn);
+    e = stage_kv(sh, l, sh->h_rows, nn, false);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied back from the device", e);
-    const dlayer_t* L = &g->layers[l];
-    const dlayer_t* N = next ? &g->layers[l + 1] : L;
+    const bool local_next = next != NULL && (l + 1 < sh->n_layers);
+    const dlayer_t* L = &sh->layers[l];
+    const dlayer_t* N = local_next ? &sh->layers[l + 1] : L;
     const size_t norm_shared = (size_t)G * H * sizeof(float);
-    norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(g->r_x, L->mlp_norm, g->eps, g->r_xn, H, G, nn);
-    if (next) norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(g->r_x, N->mlp_norm, g->eps, g->r_xn2, H, G, nn);
-    LAUNCH(L->router.dtype, router_rows_kernel, dim3(blocks_for((size_t)E, WARPS), blocks_for(n, MULTI_MAX), next ? 2 : 1), 0, s, g->r_xn,
-           g->r_xn2, L->router.w, N->router.w, g->r_router, H, E, nn, MOE_ROWS);
+    norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(sh->r_x, L->mlp_norm, sh->eps, sh->r_xn, H, G, nn);
+    if (local_next) norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(sh->r_x, N->mlp_norm, sh->eps, sh->r_xn2, H, G, nn);
+    LAUNCH(L->router.dtype, router_rows_kernel, dim3(blocks_for((size_t)E, WARPS), blocks_for(n, MULTI_MAX), local_next ? 2 : 1), 0, s, sh->r_xn,
+           sh->r_xn2, L->router.w, N->router.w, sh->r_router, H, E, nn, MOE_ROWS);
     e = cudaGetLastError();
     const size_t bytes = n * (size_t)E * sizeof(float);
     const size_t half = (size_t)MOE_ROWS * E;
-    if (e == cudaSuccess) e = cudaMemcpyAsync(g->h_rrouter, g->r_router, bytes, cudaMemcpyDeviceToHost, s);
-    if (e == cudaSuccess && next) e = cudaMemcpyAsync(g->h_rrouter + half, g->r_router + half, bytes, cudaMemcpyDeviceToHost, s);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(sh->h_rrouter, sh->r_router, bytes, cudaMemcpyDeviceToHost, s);
+    if (e == cudaSuccess && local_next) e = cudaMemcpyAsync(sh->h_rrouter + half, sh->r_router + half, bytes, cudaMemcpyDeviceToHost, s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-    memcpy(logits, g->h_rrouter, bytes);
-    if (next) memcpy(next, g->h_rrouter + half, bytes);
+    memcpy(logits, sh->h_rrouter, bytes);
+    if (local_next) memcpy(next, sh->h_rrouter + half, bytes);
+    else if (next) memset(next, 0, bytes);
     return true;
 }
 
-bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_t n, const int32_t* ids, const float* weights, size_t k,
+bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* root, size_t global_layer, size_t n, const int32_t* ids, const float* weights, size_t k,
                                  const int32_t* guess, char* err, size_t err_len) {
+    if (!root->moe || n < 1 || n != (size_t)root->r_n || global_layer >= (size_t)root->total_layers || k < 1 || k > (size_t)root->n_used ||
+        (guess && global_layer + 1 >= (size_t)root->total_layers)) {
+        return fail(err, err_len, "%zu rows' experts at layer %zu cannot be run", n, global_layer);
+    }
+    const int si = shard_index_for_layer(root, global_layer);
+    if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", global_layer);
+    struct vitna_cuda_model* g = root->shards[si] ? root->shards[si] : root;
+    const size_t layer = global_layer - (size_t)g->layer_begin;
+    if (guess && layer + 1 >= (size_t)g->n_layers) guess = NULL;
     expert_cache_t* c = &g->ec;
     const size_t E = (size_t)g->n_experts;
-    if (!g->moe || n < 1 || n != (size_t)g->r_n || layer >= (size_t)g->n_layers || k < 1 || k > (size_t)g->n_used ||
-        (guess && layer + 1 >= (size_t)g->n_layers)) {
-        return fail(err, err_len, "%zu rows' experts at layer %zu cannot be run", n, layer);
-    }
     cudaError_t e = cudaSetDevice(g->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
     const cudaStream_t s = g->stream;
@@ -6641,12 +7059,14 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
             }
             if (n_batch == 0) continue;
             vitna_expert_data_t data[EXPERTS_MAX];
+            uint32_t g_batch[EXPERTS_MAX];
+            for (size_t j = 0; j < n_batch; j++) g_batch[j] = batch[j] + c->place_base;
             if (c->stream) {
                 e = drain(c, c->p_max);
                 ok = e == cudaSuccess;
                 if (ok) {
-                    vitna_expert_stream_hold(c->stream, batch, n_batch);
-                    if (!vitna_expert_stream_wait(c->stream, batch, n_batch, data)) {
+                    vitna_expert_stream_hold(c->stream, g_batch, n_batch);
+                    if (!vitna_expert_stream_wait(c->stream, g_batch, n_batch, data)) {
                         for (int h = 0; h < n_held; h++) c->slots[c->held_list[h]].held = false;
                         return fail(err, err_len, "reading an expert from the drive failed");
                     }
@@ -6663,7 +7083,7 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
                 ok = e == cudaSuccess;
                 c->held_list[n_held++] = sl;
                 g->e_slot[batch_x[j]] = sl;
-                if (!ok && c->stream) vitna_expert_stream_release(c->stream, batch + j + 1, n_batch - j - 1);
+                if (!ok && c->stream) vitna_expert_stream_release(c->stream, g_batch + j + 1, n_batch - j - 1);
             }
             n_batch = 0;
         }
@@ -6744,7 +7164,7 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
                 if (g->e_mark[x]) continue;
                 g->e_mark[x] = 1;
                 const uint32_t place = (uint32_t)((layer + 1) * E + (size_t)x);
-                if (c->where[place] < 0) g->e_list[n_lacking++] = (int32_t)place;
+                if (c->where[place] < 0) g->e_list[n_lacking++] = (int32_t)(place + c->place_base);
             }
         }
         if (c->stream && n_lacking) vitna_expert_stream_prefetch(c->stream, (const uint32_t*)g->e_list, n_lacking);
@@ -6756,16 +7176,17 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
                 if (g->e_mark[x]) continue;
                 g->e_mark[x] = 1;
                 uint32_t place = (uint32_t)((layer + 1) * E + (size_t)x);
+                uint32_t gplace = place + c->place_base;
                 if (c->where[place] >= 0) continue;
                 vitna_expert_data_t d;
                 if (c->stream) {
-                    if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, place, &d)) continue;
+                    if (c->p_len >= c->p_max || !vitna_expert_stream_hold_ready(c->stream, gplace, &d)) continue;
                 } else {
                     for (int p = 0; p < 3; p++) d.part[p] = c->parts[(size_t)place * 3 + p];
                 }
                 const int sl = free_slot(c);
                 if (sl < 0) {
-                    if (c->stream) vitna_expert_stream_release(c->stream, &place, 1);
+                    if (c->stream) vitna_expert_stream_release(c->stream, &gplace, 1);
                     room = false;
                     break;
                 }
@@ -6786,19 +7207,20 @@ bool vitna_cuda_moe_rows_head(struct vitna_cuda_model* g, size_t n, float* const
     size_t first = 0;
     while (first < n && !logits[first]) first++;
     if (first == n) return true;
-    cudaError_t e = cudaSetDevice(g->device);
+    struct vitna_cuda_model* tail = last_shard(g);
+    cudaError_t e = cudaSetDevice(tail->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
-    const int H = g->hidden, V = g->vocab, G = g->rows_g;
+    const int H = tail->hidden, V = tail->vocab, G = tail->rows_g;
     for (size_t r0 = first; r0 < n; r0 += LOGIT_ROWS) {
         const size_t m = n - r0 < LOGIT_ROWS ? n - r0 : LOGIT_ROWS;
-        LAUNCH(g->lm_head.dtype, head_multi_kernel, dim3(grid_for(g, V), blocks_for(m, (size_t)G)), (size_t)G * H * sizeof(float), g->stream,
-               g->r_x + r0 * H, g->final_norm, g->eps, g->lm_head.w, g->r_logits, H, V, G, (int)m);
+        LAUNCH(tail->lm_head.dtype, head_multi_kernel, dim3(grid_for(tail, V), blocks_for(m, (size_t)G)), (size_t)G * H * sizeof(float), tail->stream,
+               tail->r_x + r0 * H, tail->final_norm, tail->eps, tail->lm_head.w, tail->r_logits, H, V, G, (int)m);
         e = cudaGetLastError();
-        if (e == cudaSuccess) e = cudaMemcpyAsync(g->h_rlogits, g->r_logits, m * (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, g->stream);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(g->stream);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(tail->h_rlogits, tail->r_logits, m * (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, tail->stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(tail->stream);
         if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
         for (size_t i = 0; i < m; i++) {
-            if (logits[r0 + i]) memcpy(logits[r0 + i], g->h_rlogits + i * (size_t)V, (size_t)V * sizeof(float));
+            if (logits[r0 + i]) memcpy(logits[r0 + i], tail->h_rlogits + i * (size_t)V, (size_t)V * sizeof(float));
         }
     }
     return true;

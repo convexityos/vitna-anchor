@@ -8,6 +8,7 @@
 #include "compat.h"
 #include "crypto.h"
 #include "encoder.h"
+#include "gpu_plan.h"
 #include "install.h"
 #include "json.h"
 #include "kernels.h"
@@ -72,8 +73,11 @@ static void print_usage(const char* prog) {
     printf("--expert-cache <MiB> reads a mixture of experts' experts from the drive as they are needed, with direct I/O,\n");
     printf("into a cache in memory of that size, rather than mapping them; the logits are the same, bit for bit. With\n");
     printf("--timing, generate also says how the cache did.\n");
-    printf("--device cpu|cuda runs the model on the CPU (the default) or on the first CUDA device, which needs an\n");
-    printf("engine built with the CUDA path. Asked for a device it cannot use, the engine says why and stops.\n");
+    printf("--device cpu|cuda|cuda:<ids> runs the model on the CPU (the default), on GPU 0, or split across\n");
+    printf("multiple GPUs (for example --device cuda:0,1), which needs an engine built with the CUDA or HIP path.\n");
+    printf("Asked for a device it cannot use, the engine says why and stops.\n");
+    printf("--gpu-split <w0,w1,...>, with --device cuda:<ids>, apportions model layers across those GPUs by\n");
+    printf("positive weights (default: proportional to each GPU's free VRAM after fixed embed/head and reserve).\n");
     printf("--threads <n> sets the CPU thread count for CPU decode and embeddings (default: sensible core count for\n");
     printf("decode, all processors for embeddings). Output logits and embeddings are bit-for-bit identical on any count.\n");
     printf("--gpu-expert-cache <MiB>, with --device cuda, is how much of the GPU holds a mixture of experts' experts, each\n");
@@ -156,6 +160,7 @@ typedef struct {
     const char* model_id;
     const char* host;
     const char* device;
+    const char* gpu_split;
     const char* router_out;   /* tests of a mixture of experts: see routing_begin */
     const char* experts_out;
     const char* experts_in;
@@ -257,6 +262,7 @@ static bool parse_args(int argc, char** argv, args_t* a) {
         else if (TAKE("--model-id")) a->model_id = v;
         else if (TAKE("--host")) a->host = v;
         else if (TAKE("--device")) a->device = v;
+        else if (TAKE("--gpu-split")) a->gpu_split = v;
         else if (TAKE("--router-out")) a->router_out = v;
         else if (TAKE("--experts-out")) a->experts_out = v;
         else if (TAKE("--experts-in")) a->experts_in = v;
@@ -679,7 +685,41 @@ done:
 }
 
 static bool wants_cuda(const args_t* a) {
-    return a->device && strcmp(a->device, "cuda") == 0;
+    if (!a->device) return false;
+    return strcmp(a->device, "cuda") == 0 || strncmp(a->device, "cuda:", 5) == 0 ||
+           strcmp(a->device, "hip") == 0 || strncmp(a->device, "hip:", 4) == 0;
+}
+
+static bool parse_gpu_selection(const args_t* a, int* out_ids, size_t* out_count, double* out_ratios, bool* out_has_ratios,
+                                char* err, size_t err_len) {
+    *out_count = 0;
+    *out_has_ratios = false;
+    if (!wants_cuda(a)) return true;
+    if (strcmp(a->device, "cuda") == 0 || strcmp(a->device, "hip") == 0) {
+        out_ids[0] = 0;
+        *out_count = 1;
+    } else {
+        if (!vitna_gpu_parse_device_list(a->device, out_ids, VITNA_MAX_GPUS, out_count, err, err_len)) return false;
+    }
+    /* For tests on a single-GPU box: VITNA_TEST_GPU_SHARDS=N splits layers across N
+     * logical pipeline shards on out_ids[0] using the same multi-shard execution path. */
+    const char* test_shards = getenv("VITNA_TEST_GPU_SHARDS");
+    if (test_shards && *test_shards && *out_count == 1) {
+        char* end = NULL;
+        const unsigned long k = strtoul(test_shards, &end, 10);
+        if (*end || k < 2 || k > VITNA_MAX_GPUS) {
+            snprintf(err, err_len, "VITNA_TEST_GPU_SHARDS must be an integer between 2 and %d, not %s", VITNA_MAX_GPUS, test_shards);
+            return false;
+        }
+        const int base_id = out_ids[0];
+        for (unsigned long i = 0; i < k; i++) out_ids[i] = base_id;
+        *out_count = (size_t)k;
+    }
+    if (a->gpu_split) {
+        if (!vitna_gpu_parse_ratios(a->gpu_split, *out_count, out_ratios, err, err_len)) return false;
+        *out_has_ratios = true;
+    }
+    return true;
 }
 
 /* For tests only: VITNA_TEST_FAIL_STEP=<position> makes the step at that
@@ -758,10 +798,25 @@ static bool load_model(const args_t* a, vitna_llama_t* m) {
     }
     /* Asked for the GPU, the model runs there or not at all. A mixture of
      * experts copies its experts there from the cache above, if there is one. */
-    if (wants_cuda(a) && !vitna_llama_use_cuda(m, a->gpu_expert_cache_mib << 20, err, sizeof(err))) {
-        fprintf(stderr, "--device cuda: %s\n", err);
-        vitna_llama_free(m);
-        return false;
+    if (wants_cuda(a)) {
+        int dev_ids[VITNA_MAX_GPUS];
+        double split_ratios[VITNA_MAX_GPUS];
+        size_t n_devs = 0;
+        bool has_ratios = false;
+        if (!parse_gpu_selection(a, dev_ids, &n_devs, split_ratios, &has_ratios, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a->device, err);
+            vitna_llama_free(m);
+            return false;
+        }
+        const char* test_shards = getenv("VITNA_TEST_GPU_SHARDS");
+        if (test_shards && *test_shards && n_devs > 1 && (strcmp(a->device, "cuda") == 0 || strcmp(a->device, "hip") == 0)) {
+            fprintf(stderr, "VITNA_TEST_GPU_SHARDS is set, for a test: splitting across %zu logical shards on GPU %d.\n", n_devs, dev_ids[0]);
+        }
+        if (!vitna_llama_use_cuda_plan(m, a->gpu_expert_cache_mib << 20, dev_ids, n_devs, has_ratios ? split_ratios : NULL, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a->device, err);
+            vitna_llama_free(m);
+            return false;
+        }
     }
     if (wants_cuda(a) && m->cfg.n_experts && a->gpu_kv_layers < 0 && vitna_llama_gpu_kv_layers(m) < m->cfg.n_layers) {
         fprintf(stderr, "The GPU has room for the key-value cache of %zu of the model's %zu layers at --ctx %zu; the others' is in page-locked "
@@ -1798,6 +1853,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--gpu-kv-layers needs --device cuda\n");
         return 1;
     }
+    if (a.gpu_split && !wants_cuda(&a)) {
+        fprintf(stderr, "--gpu-split needs --device cuda\n");
+        return 1;
+    }
     if (a.fast && !wants_cuda(&a)) {
         fprintf(stderr, "--precision fast needs --device cuda\n");
         return 1;
@@ -1806,6 +1865,14 @@ int main(int argc, char** argv) {
         char err[512];
         if (!wants_cuda(&a)) {
             fprintf(stderr, "--device must be cpu or cuda, not %s\n", a.device);
+            return 1;
+        }
+        int dev_ids[VITNA_MAX_GPUS];
+        double split_ratios[VITNA_MAX_GPUS];
+        size_t n_devs = 0;
+        bool has_ratios = false;
+        if (!parse_gpu_selection(&a, dev_ids, &n_devs, split_ratios, &has_ratios, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a.device, err);
             return 1;
         }
         if (!vitna_llama_cuda_probe(err, sizeof(err))) {

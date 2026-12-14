@@ -56,6 +56,23 @@ int vitna_cuda_devices(vitna_cuda_device_t* out, int max);
 struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab, size_t expert_cache_bytes,
                                            char* err, size_t err_len);
 
+/**
+ * Gate A13: upload m across one or more CUDA/HIP devices using pipeline-parallel
+ * contiguous layer splitting (gpu_plan.h). When device_ids is NULL or n_devices == 0,
+ * defaults to device 0 (identical to vitna_cuda_create). When split_ratios is NULL,
+ * layers are split proportionally to each device's free VRAM after fixed embed/head
+ * and reserve headroom. Returns NULL with the reason in err on failure.
+ */
+struct vitna_cuda_model* vitna_cuda_create_plan(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab,
+                                                size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                                                const double* split_ratios, char* err, size_t err_len);
+
+/** Number of pipeline-parallel GPU shards in g (1 for single-GPU). */
+int vitna_cuda_shard_count(const struct vitna_cuda_model* g);
+
+/** Concise human-readable summary of g's layer-split plan (empty for single-GPU). */
+const char* vitna_cuda_plan_summary(const struct vitna_cuda_model* g, char* buf, size_t len);
+
 /*
  * A mixture of experts runs a token a layer at a time, its prompts too:
  * vitna_cuda_moe_route for layer 0, which also embeds the token, then
