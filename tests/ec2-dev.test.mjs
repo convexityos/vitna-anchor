@@ -79,4 +79,7 @@ test('buildRunInstancesArgs enforces IMDSv2, stop-on-shutdown, gp3 EBS, and opti
     region: 'us-east-1',
   });
   assert.ok(spotArgs.includes('--instance-market-options'));
+  const spotOpt = JSON.parse(spotArgs[spotArgs.indexOf('--instance-market-options') + 1]);
+  assert.equal(spotOpt.SpotOptions.SpotInstanceType, 'persistent');
+  assert.equal(spotOpt.SpotOptions.InstanceInterruptionBehavior, 'stop');
 });
