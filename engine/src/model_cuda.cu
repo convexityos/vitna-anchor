@@ -5006,6 +5006,47 @@ void vitna_cuda_wait(struct vitna_cuda_model* g) {
     }
 }
 
+bool vitna_cuda_copy_prefix(struct vitna_cuda_model* g, size_t dst_seq, size_t src_seq, size_t n_tokens, char* err, size_t err_len) {
+    if (!g || dst_seq >= (size_t)g->seqs || src_seq >= (size_t)g->seqs || n_tokens > (size_t)g->ctx) {
+        return fail(err, err_len, "invalid sequence or token count for KV prefix copy");
+    }
+    if (dst_seq == src_seq || n_tokens == 0) return true;
+    const int ns = g->n_shards > 0 ? g->n_shards : 1;
+    for (int s = 0; s < ns; s++) {
+        struct vitna_cuda_model* sh = g->shards[s] ? g->shards[s] : g;
+        cudaError_t e = cudaSetDevice(sh->device);
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+        const size_t kv_dim = (size_t)sh->n_kv_heads * (size_t)sh->head_dim;
+        const size_t seq_stride = (size_t)sh->ctx * kv_dim;
+        const size_t copy_bytes = n_tokens * kv_dim * sizeof(float);
+        for (int l = 0; l < sh->kv_layers; l++) {
+            const size_t layer_off = (size_t)l * (size_t)sh->seqs * seq_stride;
+            float* dst_k = sh->k_cache + layer_off + dst_seq * seq_stride;
+            const float* src_k = sh->k_cache + layer_off + src_seq * seq_stride;
+            float* dst_v = sh->v_cache + layer_off + dst_seq * seq_stride;
+            const float* src_v = sh->v_cache + layer_off + src_seq * seq_stride;
+            e = cudaMemcpyAsync(dst_k, src_k, copy_bytes, cudaMemcpyDeviceToDevice, sh->stream);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(dst_v, src_v, copy_bytes, cudaMemcpyDeviceToDevice, sh->stream);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "copying key-value prefix on the device failed", e);
+        }
+        if (sh->kv_layers < sh->n_layers) {
+            e = cudaStreamSynchronize(sh->stream);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "waiting for device before host KV prefix copy failed", e);
+            for (int l = sh->kv_layers; l < sh->n_layers; l++) {
+                const size_t hl = (size_t)(l - sh->kv_layers);
+                const size_t layer_off = hl * (size_t)sh->seqs * seq_stride;
+                float* dst_k = sh->k_host + layer_off + dst_seq * seq_stride;
+                const float* src_k = sh->k_host + layer_off + src_seq * seq_stride;
+                float* dst_v = sh->v_host + layer_off + dst_seq * seq_stride;
+                const float* src_v = sh->v_host + layer_off + src_seq * seq_stride;
+                memcpy(dst_k, src_k, copy_bytes);
+                memcpy(dst_v, src_v, copy_bytes);
+            }
+        }
+    }
+    return true;
+}
+
 bool vitna_cuda_lost(struct vitna_cuda_model* g, char* err, size_t err_len) {
     /* An error that is not sticky, as a launch refused for its shape, ends
      * here. cudaGetLastError cannot tell the two apart itself: after an

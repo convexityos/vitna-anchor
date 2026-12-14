@@ -249,6 +249,12 @@ const char* vitna_cuda_device_name(const struct vitna_cuda_model* g);
 void vitna_cuda_wait(struct vitna_cuda_model* g);
 
 /**
+ * Copy positions [0, n_tokens) of sequence src_seq's key-value cache into
+ * dst_seq across every shard (device-resident and host-staged KV layers).
+ */
+bool vitna_cuda_copy_prefix(struct vitna_cuda_model* g, size_t dst_seq, size_t src_seq, size_t n_tokens, char* err, size_t err_len);
+
+/**
  * After one of the calls above has failed: whether the device can run
  * anything more in this process. CUDA calls some errors sticky (an illegal
  * address, a kernel that faulted or ran too long, and others): any further

@@ -247,6 +247,14 @@ void vitna_llama_reset(vitna_llama_t* m);
 void vitna_llama_truncate(vitna_llama_t* m, size_t seq, size_t n);
 
 /**
+ * Copy the first n_tokens positions of sequence src_seq's key-value cache into
+ * dst_seq (across CPU memory or all GPU shards and host-staged KV layers) and
+ * set m->past[dst_seq] = n_tokens. Enables cross-sequence Radix prefix KV
+ * sharing with bit-exact parity. Returns false on invalid bounds or GPU error.
+ */
+bool vitna_llama_copy_prefix(vitna_llama_t* m, size_t dst_seq, size_t src_seq, size_t n_tokens);
+
+/**
  * Run one token at sequence seq's next position (m->past[seq]), adding its
  * keys and values to that sequence's cache. Writes vocab logits to logits
  * unless it is NULL, which skips the output projection. Returns false if the

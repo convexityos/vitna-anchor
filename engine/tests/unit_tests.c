@@ -31,11 +31,13 @@
 #include "gpu_plan.h"
 #include "json.h"
 #include "jsonpfx.h"
+#include "jsonschema.h"
 #include "kernels.h"
 #include "kv_cache.h"
 #include "model.h"
 #include "ops.h"
 #include "quant.h"
+#include "radix_kv.h"
 #include "safetensors.h"
 #include "sampler.h"
 #include "strbuf.h"
@@ -2779,6 +2781,239 @@ static void test_checkpoint_attestation(void) {
     }
 }
 
+static bool jschema_accepts_full(const char* schema_json, const char* candidate, bool* out_complete, bool* out_can_end) {
+    char err[256];
+    vitna_json_doc_t* doc = vitna_json_parse(schema_json, strlen(schema_json), err, sizeof(err));
+    if (!doc) return false;
+    vitna_jschema_t* s = vitna_jschema_compile(vitna_json_root(doc), err, sizeof(err));
+    vitna_json_free(doc);
+    if (!s) return false;
+    vitna_jschema_state_t st;
+    vitna_jschema_init(s, &st);
+    bool ok = vitna_jschema_feed(s, &st, (const unsigned char*)candidate, strlen(candidate));
+    if (out_complete) *out_complete = ok && vitna_jschema_complete(s, &st);
+    if (out_can_end) *out_can_end = ok && vitna_jschema_can_end(s, &st);
+    vitna_jschema_free(s);
+    return ok;
+}
+
+static bool jschema_compiles(const char* schema_json, char* err, size_t err_len) {
+    vitna_json_doc_t* doc = vitna_json_parse(schema_json, strlen(schema_json), err, err_len);
+    if (!doc) return false;
+    vitna_jschema_t* s = vitna_jschema_compile(vitna_json_root(doc), err, err_len);
+    vitna_json_free(doc);
+    if (!s) return false;
+    vitna_jschema_free(s);
+    return true;
+}
+
+static void test_jsonschema(void) {
+    char err[256];
+    bool comp = false, can_end = false;
+
+    /* 1. Strict object with required keys, additionalProperties: false, nested array, enum, integer. */
+    const char* user_schema =
+        "{"
+        "\"type\":\"object\","
+        "\"properties\":{"
+          "\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":10},"
+          "\"age\":{\"type\":\"integer\"},"
+          "\"role\":{\"enum\":[\"admin\",\"user\"]},"
+          "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":2}"
+        "},"
+        "\"required\":[\"name\",\"age\",\"role\"],"
+        "\"additionalProperties\":false"
+        "}";
+    CHECK(jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36,\"role\":\"admin\",\"tags\":[\"math\"]}", &comp, &can_end) && comp && can_end,
+          "jsonschema accepts valid strict object");
+    CHECK(jschema_accepts_full(user_schema, "{\"role\":\"user\",\"age\":-1,\"name\":\"B\"}", &comp, &can_end) && comp,
+          "jsonschema accepts required keys in any order with optional omitted");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36}", &comp, &can_end),
+          "jsonschema rejects object missing required key");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36,\"role\":\"admin\",\"extra\":1}", &comp, &can_end),
+          "jsonschema rejects undeclared key when additionalProperties is false");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"name\":\"Bob\",\"age\":36,\"role\":\"admin\"}", &comp, &can_end),
+          "jsonschema rejects duplicate declared key");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"\",\"age\":36,\"role\":\"admin\"}", &comp, &can_end),
+          "jsonschema enforces string minLength");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"01234567890\",\"age\":36,\"role\":\"admin\"}", &comp, &can_end),
+          "jsonschema enforces string maxLength");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36.5,\"role\":\"admin\"}", &comp, &can_end),
+          "jsonschema forbids decimal point for integer type");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36,\"role\":\"guest\"}", &comp, &can_end),
+          "jsonschema rejects value outside enum");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36,\"role\":\"admin\",\"tags\":[]}", &comp, &can_end),
+          "jsonschema enforces array minItems");
+    CHECK(!jschema_accepts_full(user_schema, "{\"name\":\"Ada\",\"age\":36,\"role\":\"admin\",\"tags\":[\"a\",\"b\",\"c\"]}", &comp, &can_end),
+          "jsonschema enforces array maxItems");
+
+    /* 2. Prefix-overlapping numeric enum ([1, 10]) and top-level integer can_end. */
+    const char* num_enum = "{\"enum\":[1,10]}";
+    CHECK(jschema_accepts_full(num_enum, "1", &comp, &can_end) && !comp && can_end,
+          "jsonschema prefix-overlapping enum [1,10] marks '1' as can_end without premature stop");
+    CHECK(jschema_accepts_full(num_enum, "10", &comp, &can_end) && comp && can_end,
+          "jsonschema prefix-overlapping enum [1,10] completes on '10'");
+    CHECK(!jschema_accepts_full(num_enum, "12", &comp, &can_end),
+          "jsonschema rejects '12' for enum [1,10]");
+    CHECK(jschema_accepts_full("{\"type\":\"object\",\"properties\":{\"x\":{\"enum\":[1,10]}},\"required\":[\"x\"]}", "{\"x\":1}", &comp, &can_end) && comp,
+          "jsonschema closes object immediately after prefix enum value '1'");
+
+    /* 3. Recursive $ref + nullable anyOf (Pydantic/Zod style). */
+    const char* node_schema =
+        "{"
+        "\"$defs\":{"
+          "\"Node\":{"
+            "\"type\":\"object\","
+            "\"properties\":{"
+              "\"val\":{\"type\":\"integer\"},"
+              "\"next\":{\"anyOf\":[{\"$ref\":\"#/$defs/Node\"},{\"type\":\"null\"}]}"
+            "},"
+            "\"required\":[\"val\",\"next\"],"
+            "\"additionalProperties\":false"
+          "}"
+        "},"
+        "\"$ref\":\"#/$defs/Node\""
+        "}";
+    CHECK(jschema_accepts_full(node_schema, "{\"val\":1,\"next\":{\"val\":2,\"next\":null}}", &comp, &can_end) && comp,
+          "jsonschema handles recursive $ref and nullable anyOf");
+    CHECK(!jschema_accepts_full(node_schema, "{\"val\":1,\"next\":\"nope\"}", &comp, &can_end),
+          "jsonschema rejects invalid branch in nullable anyOf");
+
+    /* 4. maxProperties + required deadlock prevention. */
+    const char* maxp_schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"maxProperties\":1}";
+    CHECK(jschema_accepts_full(maxp_schema, "{\"a\":7}", &comp, &can_end) && comp,
+          "jsonschema accepts required property under maxProperties=1");
+    CHECK(!jschema_accepts_full(maxp_schema, "{\"b\":7}", &comp, &can_end),
+          "jsonschema forbids non-required key when remaining maxProperties slots equal unseen required count");
+
+    /* 5. Fail-closed validation of unsupported or unsatisfiable schemas. */
+    CHECK(!jschema_compiles("{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", err, sizeof(err)) && strstr(err, "pattern") != NULL,
+          "jsonschema fails closed on unsupported keyword pattern: %s", err);
+    CHECK(!jschema_compiles("{\"type\":\"integer\",\"minimum\":5}", err, sizeof(err)) && strstr(err, "minimum") != NULL,
+          "jsonschema fails closed on unsupported keyword minimum: %s", err);
+    CHECK(!jschema_compiles("{\"anyOf\":[{\"type\":\"object\"},{\"type\":\"object\"}]}", err, sizeof(err)),
+          "jsonschema fails closed on overlapping anyOf branches");
+    CHECK(!jschema_compiles("{\"$defs\":{\"A\":{\"$ref\":\"#/$defs/A\"}},\"$ref\":\"#/$defs/A\"}", err, sizeof(err)),
+          "jsonschema fails closed on direct cyclic $ref");
+    CHECK(!jschema_compiles("{\"type\":\"array\",\"minItems\":3,\"maxItems\":1}", err, sizeof(err)),
+          "jsonschema fails closed on minItems > maxItems");
+    CHECK(!jschema_compiles("{\"type\":\"object\",\"required\":[\"x\"],\"additionalProperties\":false}", err, sizeof(err)),
+          "jsonschema fails closed when required key is disallowed by additionalProperties: false");
+}
+
+static void test_kv_cache(void) {
+    vitna_paged_kv_cache_t cache;
+    /* Intentionally dirty stack memory to verify init zeroes everything. */
+    memset(&cache, 0xA5, sizeof(cache));
+    /* 4 layers, 2 kv heads, head_dim 4, 48 tokens/layer -> 3 blocks/layer -> 12 total blocks. */
+    CHECK(vitna_kv_cache_init(&cache, 4, 2, 4, 48), "kv_cache init succeeds");
+    CHECK(cache.total_blocks == 12 && cache.free_blocks == 12 && cache.max_blocks_per_layer == 3,
+          "kv_cache sizes physical block pool across all layers (%zu total, %zu/layer)", cache.total_blocks, cache.max_blocks_per_layer);
+
+    /* Allocate block 0 across all 4 layers (4 blocks), pin it as prefix 0x1234. */
+    for (size_t l = 0; l < 4; l++) {
+        vitna_kv_block_t* b = vitna_kv_cache_get_or_alloc(&cache, l, 0);
+        CHECK(b != NULL, "kv_cache allocates layer %zu pos 0", l);
+        if (b) b->key_data[0] = (float)(l + 1);
+    }
+    CHECK(cache.free_blocks == 8, "kv_cache tracks free_blocks accurately (%zu)", cache.free_blocks);
+    CHECK(vitna_kv_cache_pin_prefix(&cache, 0x1234ULL, 16), "kv_cache pins prefix across all layers");
+
+    /* Allocate blocks 1 and 2 across all 4 layers (fills remaining 8 blocks). */
+    for (size_t l = 0; l < 4; l++) {
+        CHECK(vitna_kv_cache_get_or_alloc(&cache, l, 16) != NULL, "kv_cache allocates block 1 layer %zu", l);
+        CHECK(vitna_kv_cache_get_or_alloc(&cache, l, 32) != NULL, "kv_cache allocates block 2 layer %zu", l);
+    }
+    CHECK(cache.free_blocks == 0, "kv_cache pool fully occupied");
+
+    /* Touch block 1 of layer 0 so block 2 of layer 0 becomes strictly older than block 1 of layer 0. */
+    vitna_kv_block_t* b1_l0 = vitna_kv_cache_get_or_alloc(&cache, 0, 16);
+    uint32_t oldest_id = cache.layer_block_tables[0][2];
+    /* Make every other unpinned block newer than oldest_id. */
+    for (size_t l = 0; l < 4; l++) {
+        for (size_t b = 1; b < 3; b++) {
+            if (l == 0 && b == 2) continue;
+            vitna_kv_cache_get_or_alloc(&cache, l, b * 16);
+        }
+    }
+    (void)b1_l0;
+    CHECK(vitna_kv_cache_evict_lru(&cache, 1), "kv_cache LRU eviction succeeds");
+    CHECK(cache.free_blocks == 1 && cache.block_pool[oldest_id].num_tokens == 0 &&
+          cache.layer_block_tables[0][2] == UINT32_MAX,
+          "kv_cache LRU evicts least-recently-used unpinned block and unbinds table");
+
+    /* Pinned prefix still matches and restores block 0. */
+    size_t matched = 0;
+    CHECK(vitna_kv_cache_match_prefix(&cache, 0x1234ULL, &matched) && matched == 16,
+          "kv_cache matches pinned prefix after eviction");
+    CHECK(vitna_kv_cache_get_or_alloc(&cache, 0, 999) == NULL,
+          "kv_cache bounds-checks out-of-range token_pos");
+    vitna_kv_cache_free(&cache);
+    CHECK(cache.block_pool == NULL && cache.num_pinned_prefixes == 0, "kv_cache_free cleans up completely");
+}
+
+static void test_radix_kv(void) {
+    vitna_radix_tree_t tree;
+    CHECK(vitna_radix_tree_init(&tree), "radix tree init succeeds");
+
+    /* 1. Edge splitting on partial prefix overlap and accurate partial-edge block matching. */
+    const uint32_t seq_a[4] = { 10, 20, 30, 40 };
+    const uint32_t blk_a[4] = { 100, 101, 102, 103 };
+    const uint32_t seq_b[4] = { 10, 20, 50, 60 };
+    const uint32_t blk_b[4] = { 100, 101, 202, 203 };
+
+    vitna_radix_node_t* na = vitna_radix_tree_insert(&tree, tree.root, seq_a, 4, blk_a, 4);
+    CHECK(na != NULL && tree.total_nodes == 2 && tree.total_tokens_cached == 4,
+          "radix insert first sequence creates 1 child node");
+
+    /* Partial edge match BEFORE split: [10, 20, 99] must match 2 tokens and ONLY copy 2 blocks. */
+    const uint32_t probe[3] = { 10, 20, 99 };
+    uint32_t out_blks[4] = { 999, 999, 999, 999 };
+    vitna_radix_node_t* mnode = NULL;
+    size_t m = vitna_radix_tree_match(&tree, probe, 3, out_blks, 4, &mnode);
+    CHECK(m == 2 && out_blks[0] == 100 && out_blks[1] == 101 && out_blks[2] == 999,
+          "radix partial edge match returns 2 tokens and copies only 2 blocks (got m=%zu, blk2=%u)", m, out_blks[2]);
+
+    /* Insert overlapping seq_b: must split [10,20,30,40] into [10,20] -> {[30,40], [50,60]}. */
+    vitna_radix_node_t* nb = vitna_radix_tree_insert(&tree, tree.root, seq_b, 4, blk_b, 4);
+    CHECK(nb != NULL && tree.root->num_children == 1 && tree.total_nodes == 4 && tree.total_tokens_cached == 6,
+          "radix insert splits overlapping edge instead of duplicating sibling (children=%zu, nodes=%zu, toks=%zu)",
+          tree.root->num_children, tree.total_nodes, tree.total_tokens_cached);
+
+    memset(out_blks, 0, sizeof(out_blks));
+    m = vitna_radix_tree_match(&tree, seq_b, 4, out_blks, 4, &mnode);
+    CHECK(m == 4 && out_blks[0] == 100 && out_blks[1] == 101 && out_blks[2] == 202 && out_blks[3] == 203,
+          "radix match after split returns all 4 tokens and exact split block IDs");
+
+    /* Decref prunes leaves and then empty ancestor automatically. */
+    vitna_radix_node_decref(&tree, na);
+    CHECK(tree.total_nodes == 3 && tree.total_tokens_cached == 4,
+          "radix decref prunes zero-ref leaf (nodes=%zu, toks=%zu)", tree.total_nodes, tree.total_tokens_cached);
+    vitna_radix_node_decref(&tree, nb);
+    CHECK(tree.total_nodes == 1 && tree.total_tokens_cached == 0 && tree.root->num_children == 0,
+          "radix decref prunes chain back to empty root (nodes=%zu, toks=%zu)", tree.total_nodes, tree.total_tokens_cached);
+
+    /* 2. Sequence-level prefix ownership and handoff when one sequence detaches. */
+    const int32_t s0[5] = { 1, 2, 3, 4, 5 };
+    const int32_t s1[5] = { 1, 2, 3, 8, 9 };
+    const int32_t q2[5] = { 1, 2, 3, 7, 7 };
+    vitna_radix_node_t* n0 = vitna_radix_tree_attach_seq(&tree, s0, 5, 0);
+    vitna_radix_node_t* n1 = vitna_radix_tree_attach_seq(&tree, s1, 5, 1);
+    uint32_t src = UINT32_MAX;
+    size_t ml = vitna_radix_tree_match_seq(&tree, q2, 5, 2, &src);
+    CHECK(ml == 3 && (src == 0 || src == 1), "radix match_seq finds shared 3-token prefix on active sequence");
+
+    /* Detach sequence 1; shared prefix [1,2,3] must cleanly hand off ownership to sequence 0. */
+    vitna_radix_tree_detach_seq(&tree, n1, 1);
+    src = UINT32_MAX;
+    ml = vitna_radix_tree_match_seq(&tree, q2, 5, 2, &src);
+    CHECK(ml == 3 && src == 0, "radix match_seq hands off prefix ownership to remaining seq 0 (got src=%u)", src);
+
+    vitna_radix_tree_detach_seq(&tree, n0, 0);
+    CHECK(tree.total_nodes == 1 && tree.total_tokens_cached == 0, "radix detach_seq cleans up entire tree");
+    vitna_radix_tree_free(&tree);
+}
+
 int main(void) {
     test_quant();
     test_dequant_paths();
@@ -2793,6 +3028,9 @@ int main(void) {
     test_api_helpers();
     test_checkpoint_attestation();
     test_jsonpfx();
+    test_jsonschema();
+    test_kv_cache();
+    test_radix_kv();
     test_json();
     test_py_json();
     test_reply_parser();

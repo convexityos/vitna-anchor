@@ -26,6 +26,7 @@ extern "C" {
 typedef struct {
     uint32_t block_id;
     uint16_t num_tokens;
+    uint64_t last_used; /* monotonic access timestamp for true LRU eviction */
     float* key_data;    /* [VITNA_KV_BLOCK_SIZE, num_kv_heads, head_dim] */
     float* value_data;  /* [VITNA_KV_BLOCK_SIZE, num_kv_heads, head_dim] */
 } vitna_kv_block_t;
@@ -46,10 +47,12 @@ typedef struct {
     size_t num_layers;
     size_t num_kv_heads;
     size_t head_dim;
+    size_t max_blocks_per_layer;
     size_t total_blocks;
     size_t free_blocks;
+    uint64_t access_clock;
     vitna_kv_block_t* block_pool;
-    uint32_t** layer_block_tables; /* [num_layers][max_blocks_per_seq] */
+    uint32_t** layer_block_tables; /* [num_layers][max_blocks_per_layer] */
     size_t* layer_seq_lens;        /* [num_layers] */
     vitna_pinned_kv_prefix_t pinned_prefixes[VITNA_MAX_PINNED_PREFIXES];
     size_t num_pinned_prefixes;
@@ -57,6 +60,8 @@ typedef struct {
 
 /**
  * Initialize paged block KV cache.
+ * max_total_tokens is the maximum token capacity per layer; the physical block
+ * pool is sized across all num_layers layers.
  */
 bool vitna_kv_cache_init(
     vitna_paged_kv_cache_t* cache,
@@ -67,7 +72,7 @@ bool vitna_kv_cache_init(
 );
 
 /**
- * Free all allocated blocks in paged KV cache.
+ * Free all allocated blocks, tables, and pinned prefix metadata in paged KV cache.
  */
 void vitna_kv_cache_free(vitna_paged_kv_cache_t* cache);
 
@@ -140,7 +145,7 @@ size_t vitna_chunked_prefill_step(
 
 /**
  * Dynamic LRU page eviction when block pool is exhausted.
- * Evicts oldest unpinned blocks to free capacity for active generation.
+ * Evicts least-recently-used unpinned blocks to free capacity for active generation.
  */
 bool vitna_kv_cache_evict_lru(
     vitna_paged_kv_cache_t* cache,

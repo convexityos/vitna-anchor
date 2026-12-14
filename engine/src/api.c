@@ -15,6 +15,8 @@
 #include "convert.h"
 #include "json.h"
 #include "jsonpfx.h"
+#include "jsonschema.h"
+#include "radix_kv.h"
 #include "sampler.h"
 #include "strbuf.h"
 #include <math.h>
@@ -34,6 +36,7 @@
  * and again: every token inside a string, for one. So the masks of the last
  * MASK_CACHE states are kept, a bit a token (mask_json). */
 #define MASK_CACHE 32
+#define JSCHEMA_MASK_CACHE 16
 
 /* The most threads a round's requests take their tokens on, the scheduler's
  * own among them (take_all). */
@@ -54,13 +57,22 @@ typedef struct {
     size_t left;         /* how many can */
     uint64_t used;       /* when it last served, to replace the one unused longest */
 } mask_entry_t;
+
+typedef struct {
+    vitna_jschema_state_t key;
+    bool can_end;
+    uint32_t* allowed;
+    size_t left;
+    uint64_t used;
+} jschema_mask_entry_t;
 #define NO_MODEL_MESSAGE \
     "This server was started without a model, so it serves none. Start it with: vitna-anchor serve --model <dir>"
 
 /* A sequence of the model's cache, lent to one request at a time. */
 typedef struct {
-    vitna_token_list_t cached;  /* the tokens whose keys and values it holds, in order */
-    uint64_t used;              /* when it was last lent, so the one unused longest goes first */
+    vitna_token_list_t cached;     /* the tokens whose keys and values it holds, in order */
+    vitna_radix_node_t* radix_node;/* its leaf in api->radix, or NULL */
+    uint64_t used;                 /* when it was last lent, so the one unused longest goes first */
     bool busy;
 } seq_t;
 
@@ -86,6 +98,7 @@ struct vitna_api {
     uint64_t counter;
     float* row;                     /* a prompt's last logits */
     seq_t* seqs;                    /* one per sequence of the model's cache */
+    vitna_radix_tree_t radix;       /* compressed Radix tree indexing cached prefixes across seqs */
     uint64_t seq_clock;
     size_t rows_cap;                /* the rows a round can hold (round_capacity) */
     vitna_llama_row_t* rows;        /* a round's rows, */
@@ -149,7 +162,8 @@ typedef struct {
     bool stream;
     bool include_usage;
     bool has_stream_options;
-    bool json;              /* response_format json_object: only a valid JSON object may be generated */
+    bool json;              /* response_format json_object or json_schema */
+    vitna_jschema_t* jschema; /* compiled JSON Schema when response_format is json_schema */
 
     /* A conversation in Qwen3's template, its reply read back (chat.h). */
     bool parse;             /* the reply is read into reasoning, text and tool calls */
@@ -454,7 +468,7 @@ static bool parse_params(const vitna_api_t* api, const vitna_json_value_t* root,
                 return false;
             }
         } else if ((openai && strcmp(k, "response_format") == 0) || (kind == API_RESPONSES && strcmp(k, "text") == 0)) {
-            /* response_format, or Responses' text.format: the same types. */
+            /* response_format, or Responses' text.format: text, json_object, or json_schema. */
             const vitna_json_value_t* f = kind == API_RESPONSES ? vitna_json_get(v, "format") : v;
             const char* t = vitna_json_as_string(vitna_json_get(f, "type"));
             if (kind == API_RESPONSES && (!f || vitna_json_is_null(f))) {
@@ -462,10 +476,35 @@ static bool parse_params(const vitna_api_t* api, const vitna_json_value_t* root,
             } else if (t && strcmp(t, "json_object") == 0) {
                 p->json = true;
             } else if (t && strcmp(t, "json_schema") == 0) {
-                unsupported(e, k, "it constrains output to a JSON object (type json_object) but not yet to a schema");
-                return false;
+                const vitna_json_value_t* spec = kind == API_RESPONSES ? f : vitna_json_get(f, "json_schema");
+                if (!spec || spec->type != VITNA_JSON_OBJECT) {
+                    set_error(e, 400, "invalid_request_error", "invalid_value", k,
+                              kind == API_RESPONSES ? "`text.format` must be an object with `schema`"
+                                                    : "`response_format.json_schema` must be an object");
+                    return false;
+                }
+                const vitna_json_value_t* strict_v = vitna_json_get(spec, "strict");
+                if (strict_v && !vitna_json_is_null(strict_v) && !vitna_json_as_bool(strict_v, &b)) {
+                    set_error(e, 400, "invalid_request_error", "invalid_value", k, "`strict` in `json_schema` must be true or false");
+                    return false;
+                }
+                const vitna_json_value_t* schema_v = vitna_json_get(spec, "schema");
+                if (!schema_v || schema_v->type != VITNA_JSON_OBJECT) {
+                    set_error(e, 400, "invalid_request_error", "invalid_value", k, "`json_schema.schema` must be a JSON Schema object");
+                    return false;
+                }
+                char serr[256];
+                vitna_jschema_t* compiled = vitna_jschema_compile(schema_v, serr, sizeof(serr));
+                if (!compiled) {
+                    set_error(e, 400, "invalid_request_error", "unsupported_parameter", k,
+                              "unsupported or invalid `json_schema`: %s", serr);
+                    return false;
+                }
+                vitna_jschema_free(p->jschema);
+                p->jschema = compiled;
+                p->json = true;
             } else if (!t || strcmp(t, "text") != 0) {
-                unsupported(e, k, "its types are text and json_object");
+                unsupported(e, k, "its types are text, json_object, and json_schema");
                 return false;
             }
         } else if (kind == API_COMPLETIONS && (strcmp(k, "tools") == 0 || strcmp(k, "functions") == 0)) {
@@ -1391,8 +1430,88 @@ typedef struct {
     const vitna_sampling_t* cfg;
     vitna_api_result_t* r;
     const char** finish;
-    vitna_jsonpfx_t json;   /* JSON mode: the object so far */
+    vitna_jsonpfx_t json;          /* JSON object mode: the object so far */
+    vitna_jschema_state_t jschema; /* JSON Schema mode: incremental PDA state */
+    jschema_mask_entry_t* jmasks;  /* per-job lock-free mask cache for json_schema */
+    uint64_t jmask_clock;
 } take_t;
+
+/* JSON Schema mode: mask logits to tokens valid under tk->p->jschema. */
+static bool mask_jschema(take_t* tk, float* row) {
+    vitna_api_t* api = tk->api;
+    const vitna_jschema_t* s = tk->p->jschema;
+    const vitna_jschema_state_t* state = &tk->jschema;
+    const size_t V = api->model->cfg.vocab;
+    const size_t words = (V + 31) / 32;
+    const bool can_end = vitna_jschema_can_end(s, state);
+
+    vitna_jschema_state_t key;
+    vitna_jschema_normalize(state, &key);
+
+    jschema_mask_entry_t* e = NULL;
+    jschema_mask_entry_t* spare = NULL;
+    if (api->mask_cache) {
+        if (!tk->jmasks) tk->jmasks = (jschema_mask_entry_t*)calloc(JSCHEMA_MASK_CACHE, sizeof(jschema_mask_entry_t));
+        if (tk->jmasks) {
+            spare = &tk->jmasks[0];
+            for (size_t i = 0; i < JSCHEMA_MASK_CACHE; i++) {
+                jschema_mask_entry_t* c = &tk->jmasks[i];
+                if (c->allowed && c->can_end == can_end && memcmp(&c->key, &key, sizeof(key)) == 0) {
+                    e = c;
+                    break;
+                }
+                if (spare->allowed && (!c->allowed || c->used < spare->used)) spare = c;
+            }
+        }
+    }
+    if (!e) {
+        if (spare && !spare->allowed) spare->allowed = (uint32_t*)malloc(words * sizeof(uint32_t));
+        if (!spare || !spare->allowed) {
+            uint8_t allowed[32];
+            vitna_jschema_next_bytes(s, state, allowed);
+            size_t left = 0;
+            for (size_t id = 0; id < V; id++) {
+                bool ok = false;
+                if (vitna_tokenizer_is_special(api->tok, (int32_t)id)) {
+                    ok = can_end;
+                } else {
+                    size_t n = 0;
+                    const unsigned char* b = vitna_tokenizer_token_bytes(api->tok, (int32_t)id, &n);
+                    ok = b && n > 0 && (allowed[b[0] >> 3] & (1u << (b[0] & 7))) && vitna_jschema_accepts(s, state, b, n);
+                }
+                if (ok) left++;
+                else row[id] = -INFINITY;
+            }
+            return left > 0;
+        }
+        e = spare;
+        memset(e->allowed, 0, words * sizeof(uint32_t));
+        e->left = 0;
+        uint8_t allowed[32];
+        vitna_jschema_next_bytes(s, state, allowed);
+        for (size_t id = 0; id < V; id++) {
+            bool ok = false;
+            if (vitna_tokenizer_is_special(api->tok, (int32_t)id)) {
+                ok = can_end;
+            } else {
+                size_t n = 0;
+                const unsigned char* b = vitna_tokenizer_token_bytes(api->tok, (int32_t)id, &n);
+                ok = b && n > 0 && (allowed[b[0] >> 3] & (1u << (b[0] & 7))) && vitna_jschema_accepts(s, state, b, n);
+            }
+            if (ok) {
+                e->allowed[id >> 5] |= 1u << (id & 31);
+                e->left++;
+            }
+        }
+        e->key = key;
+        e->can_end = can_end;
+    }
+    e->used = ++tk->jmask_clock;
+    for (size_t id = 0; id < V; id++) {
+        if (!((e->allowed[id >> 5] >> (id & 31)) & 1u)) row[id] = -INFINITY;
+    }
+    return e->left > 0;
+}
 
 enum { TAKE_GO, TAKE_END, TAKE_END_NONE };
 
@@ -1404,7 +1523,12 @@ enum { TAKE_GO, TAKE_END, TAKE_END_NONE };
 static int take_token(take_t* tk, vitna_sampler_t* sampler, float* row, int32_t* chosen) {
     const params_t* p = tk->p;
     gen_t* g = tk->g;
-    if (p->json && !mask_json(tk->api, row, &tk->json)) {
+    if (p->jschema) {
+        if (!mask_jschema(tk, row)) {
+            *tk->finish = "stop";
+            return TAKE_END_NONE;
+        }
+    } else if (p->json && !mask_json(tk->api, row, &tk->json)) {
         /* No token can continue the object. The pinned model's vocabulary
          * never gets here: the 21 bytes it lacks are control characters,
          * which JSON escapes, and UTF-8 lead bytes a string can do without. */
@@ -1437,7 +1561,8 @@ static int take_token(take_t* tk, vitna_sampler_t* sampler, float* row, int32_t*
     size_t before = g->text.len;
     if (bytes) {
         vitna_sb_append(&g->text, bytes, n);
-        if (p->json) vitna_jsonpfx_feed(&tk->json, bytes, n);
+        if (p->jschema) vitna_jschema_feed(p->jschema, &tk->jschema, bytes, n);
+        else if (p->json) vitna_jsonpfx_feed(&tk->json, bytes, n);
     }
     long long cut = find_stop(p, g->text.data ? g->text.data : "", g->text.len, before, p->prefill_len, &g->stop);
     if (cut >= 0) {
@@ -1445,8 +1570,8 @@ static int take_token(take_t* tk, vitna_sampler_t* sampler, float* row, int32_t*
         *tk->finish = "stop";
         return TAKE_END;
     }
-    if (p->json && vitna_jsonpfx_complete(&tk->json)) {
-        *tk->finish = "stop"; /* the object has closed, and nothing may follow it */
+    if (p->jschema ? vitna_jschema_complete(p->jschema, &tk->jschema) : (p->json && vitna_jsonpfx_complete(&tk->json))) {
+        *tk->finish = "stop"; /* the JSON value has closed, and nothing may follow it */
         return TAKE_END;
     }
     if (p->think && !g->think_closed) {
@@ -1633,8 +1758,23 @@ static size_t pick_seq(vitna_api_t* api, const vitna_token_list_t* ids) {
     return best;
 }
 
-/* A request's start, once it has a sequence: its headers, the prompt (what
- * the sequence already holds of it reused), and its first token. */
+/* Sync sequence s's cached token prefix into the scheduler's Radix tree. */
+static void seq_radix_sync(vitna_api_t* api, size_t s) {
+    if (!api->prefix_cache || !api->radix.root) return;
+    seq_t* q = &api->seqs[s];
+    if (q->radix_node) {
+        vitna_radix_tree_detach_seq(&api->radix, q->radix_node, (uint32_t)s);
+        q->radix_node = NULL;
+    }
+    if (q->cached.count > 0) {
+        q->radix_node = vitna_radix_tree_attach_seq(&api->radix, q->cached.ids, q->cached.count, (uint32_t)s);
+    }
+}
+
+/* Reuse the longest prefix held by this sequence or any other sequence in the
+ * Radix tree (copying KV states cross-sequence when another sequence holds a
+ * strictly longer prefix). The last prompt token is always fed again for the
+ * logits that choose the first new token. */
 static void job_begin(vitna_api_t* api, job_t* j) {
     vitna_llama_t* m = api->model;
     const params_t* p = j->p;
@@ -1679,16 +1819,59 @@ static void job_begin(vitna_api_t* api, job_t* j) {
         vitna_sb_free(&h);
     }
 
-    /* Reuse the longest prefix the sequence's cache already holds from the
-     * request it served before. The last prompt token is always fed again,
-     * for the logits that choose the first new token. */
     size_t reuse = 0;
-    if (api->prefix_cache) {
-        const size_t limit = ids->count - 1 < q->cached.count ? ids->count - 1 : q->cached.count;
-        while (reuse < limit && q->cached.ids[reuse] == ids->ids[reuse]) reuse++;
+    if (api->prefix_cache && ids->count > 1) {
+        const size_t max_reuse = ids->count - 1;
+        size_t self_cap = max_reuse < q->cached.count ? max_reuse : q->cached.count;
+        if (self_cap > m->past[j->seq]) self_cap = m->past[j->seq];
+        while (reuse < self_cap && q->cached.ids[reuse] == ids->ids[reuse]) reuse++;
+
+        uint32_t src_seq = UINT32_MAX;
+        size_t radix_len = vitna_radix_tree_match_seq(&api->radix, ids->ids, max_reuse, (uint32_t)j->seq, &src_seq);
+        if (radix_len > reuse) {
+            if (src_seq == UINT32_MAX || src_seq >= m->seqs || src_seq == j->seq) {
+                /* Fallback scan if seq_id >= 64 evicted owner_seq. */
+                size_t best_s = SIZE_MAX, best_n = reuse;
+                for (size_t s = 0; s < m->seqs; s++) {
+                    if (s == j->seq) continue;
+                    const seq_t* sq = &api->seqs[s];
+                    size_t lim = max_reuse < sq->cached.count ? max_reuse : sq->cached.count;
+                    if (lim > m->past[s]) lim = m->past[s];
+                    if (lim <= best_n) continue;
+                    size_t n = 0;
+                    while (n < lim && sq->cached.ids[n] == ids->ids[n]) n++;
+                    if (n > best_n) {
+                        best_n = n;
+                        best_s = s;
+                    }
+                }
+                if (best_s != SIZE_MAX) {
+                    src_seq = (uint32_t)best_s;
+                    radix_len = best_n;
+                }
+            }
+            if (src_seq != UINT32_MAX && src_seq < m->seqs && src_seq != j->seq) {
+                const seq_t* sq = &api->seqs[src_seq];
+                size_t avail = sq->cached.count < m->past[src_seq] ? sq->cached.count : m->past[src_seq];
+                if (radix_len > avail) radix_len = avail;
+                if (radix_len > reuse) {
+                    if (vitna_llama_copy_prefix(m, j->seq, (size_t)src_seq, radix_len)) {
+                        q->cached.count = 0;
+                        for (size_t t = 0; t < radix_len; t++) vitna_token_list_push(&q->cached, ids->ids[t]);
+                        reuse = q->cached.count;
+                    } else if (m->device_lost) {
+                        j->ok = false;
+                        j->prompting = false;
+                        j->ended = true;
+                        return;
+                    }
+                }
+            }
+        }
     }
     vitna_llama_truncate(m, j->seq, reuse);
     q->cached.count = reuse;
+    seq_radix_sync(api, j->seq);
     j->r.cached_tokens = reuse;
 
     /* A stream opens: chat's first chunk names the role; Anthropic's
@@ -1725,7 +1908,8 @@ static void job_begin(vitna_api_t* api, job_t* j) {
     j->tk.cfg = &j->cfg;
     j->tk.r = &j->r;
     j->tk.finish = &j->finish;
-    vitna_jsonpfx_init(&j->tk.json);
+    if (p->jschema) vitna_jschema_init(p->jschema, &j->tk.jschema);
+    else vitna_jsonpfx_init(&j->tk.json);
 
     /* With speculation, the text so far, for drafting: the prompt, then each
      * token taken. */
@@ -1774,6 +1958,7 @@ static void job_prompt(vitna_api_t* api, job_t* j, bool whole) {
     const size_t ran = vitna_llama_steps(m, j->seq, ids->ids + j->prompt_at, n, last ? api->row : NULL, last ? 1 : 0);
     for (size_t t = 0; t < ran; t++) vitna_token_list_push(&q->cached, ids->ids[j->prompt_at + t]);
     j->prompt_at += ran;
+    if (ran > 0) seq_radix_sync(api, j->seq);
     if (ran < n) {
         j->ok = false;
         j->prompting = false;
@@ -1911,17 +2096,17 @@ static void start_workers(vitna_api_t* api) {
 static void take_all(vitna_api_t* api, job_t* running, size_t live) {
     size_t costly = 0, n = 0;
     for (job_t* j = running; j; j = j->next) {
-        if (!j->ended && !j->prompting) costly += j->p->temperature > 0.0f || j->p->json;
+        if (j->begun && !j->ended && !j->prompting) costly += j->p->temperature > 0.0f || j->p->json;
     }
     if (live < 2 || costly < 2 || api->takers < 2) {
         for (job_t* j = running; j; j = j->next) {
-            if (!j->ended && !j->prompting) job_take(api, j, &api->samplers[0]);
+            if (j->begun && !j->ended && !j->prompting) job_take(api, j, &api->samplers[0]);
         }
         return;
     }
     if (api->workers_started + 1 < api->takers) start_workers(api);
     for (job_t* j = running; j; j = j->next) {
-        if (!j->ended && !j->prompting) api->pool_jobs[n++] = j;
+        if (j->begun && !j->ended && !j->prompting) api->pool_jobs[n++] = j;
     }
     vitna_mutex_lock(&api->pool_lock);
     api->pool_n = n;
@@ -1948,13 +2133,13 @@ static void take_all(vitna_api_t* api, job_t* running, size_t live) {
 static void run_round(vitna_api_t* api, job_t* running) {
     vitna_llama_t* m = api->model;
     size_t live = 0;
-    for (job_t* j = running; j; j = j->next) live += !j->ended && !j->prompting;
+    for (job_t* j = running; j; j = j->next) live += j->begun && !j->ended && !j->prompting;
     if (live == 0) return;
     const size_t cap = vitna_llama_exact_max(m);
     size_t spare = live == 1 ? api->speculate : (live + cap - 1) / cap * cap - live;
     size_t n = 0;
     for (job_t* j = running; j; j = j->next) {
-        if (j->ended || j->prompting) continue;
+        if (!j->begun || j->ended || j->prompting) continue;
         const size_t past = m->past[j->seq];
         size_t d = 0;
         if (j->text && spare > 0) {
@@ -2083,11 +2268,33 @@ static void response_body(const gen_t* g, const job_t* j, vitna_strbuf_t* b) {
     vitna_sb_puts(b, "}");
 }
 
+/* What a request is refused with once the GPU can run nothing more (lose).
+ * The model's device_error was written before lost was set, and is not
+ * written again. */
+static void lost_error(const vitna_api_t* api, api_error_t* e) {
+    set_error(e, 503, "server_error", "device_lost", NULL,
+              "The GPU can run nothing more in this process after this error: %s. The server is stopping; start it again to use the GPU.",
+              api->model->device_error);
+}
+
 /* A request's end: the rest of its response. */
 static void job_end(vitna_api_t* api, job_t* j) {
     const params_t* p = j->p;
     gen_t* g = &j->g;
     api_error_t e;
+    if (j->tk.jmasks) {
+        for (size_t i = 0; i < JSCHEMA_MASK_CACHE; i++) free(j->tk.jmasks[i].allowed);
+        free(j->tk.jmasks);
+        j->tk.jmasks = NULL;
+    }
+    if (!j->begun) {
+        j->r.prompt_tokens = j->ids->count;
+        if (api->model->device_lost) lost_error(api, &e);
+        else set_error(&e, 500, "server_error", NULL, NULL, "The model failed to run a step, so the reply could not be completed.");
+        j->r.status = respond_error_as(&j->sink, &e, p->kind);
+        return;
+    }
+    seq_radix_sync(api, j->seq);
     /* One line a request on stderr while drafting is on, as generate --timing
      * prints it: what drafting did, which never changes the response. */
     if (j->text) fprintf(stderr, "speculation: %zu passes, %zu tokens drafted, %zu of them taken\n", j->passes, j->drafted, j->taken);
@@ -2132,15 +2339,6 @@ static void job_end(vitna_api_t* api, job_t* j) {
     g->parts = NULL;
     vitna_sb_free(&j->headers);
     vitna_sb_free(&g->text);
-}
-
-/* What a request is refused with once the GPU can run nothing more (lose).
- * The model's device_error was written before lost was set, and is not
- * written again. */
-static void lost_error(const vitna_api_t* api, api_error_t* e) {
-    set_error(e, 503, "server_error", "device_lost", NULL,
-              "The GPU can run nothing more in this process after this error: %s. The server is stopping; start it again to use the GPU.",
-              api->model->device_error);
 }
 
 /* After a step that lost the GPU (vitna_llama_t.device_lost), which only a
@@ -2210,14 +2408,16 @@ static void scheduler(void* arg) {
         }
         vitna_mutex_unlock(&api->lock);
 
-        for (job_t* j = running; j; j = j->next) {
-            if (!j->begun) job_begin(api, j);
-        }
         /* Prompts run whole while no request is decoding, since then no one
-         * waits for them; otherwise a piece of the oldest between rounds. */
+         * waits for them; otherwise a piece of the oldest between rounds.
+         * Beginning each job right before its prompt lets concurrent requests
+         * with shared prefixes reuse KV states computed by earlier jobs in the
+         * same scheduler tick. */
         bool decoding = false;
-        for (job_t* j = running; j; j = j->next) decoding = decoding || (!j->ended && !j->prompting);
+        for (job_t* j = running; j; j = j->next) decoding = decoding || (j->begun && !j->ended && !j->prompting);
         for (job_t* j = running; j && !m->device_lost; j = j->next) {
+            if (j->ended) continue;
+            if (!j->begun) job_begin(api, j);
             if (j->ended || !j->prompting) continue;
             job_prompt(api, j, !decoding);
             if (decoding) break;
@@ -2292,6 +2492,7 @@ static vitna_api_result_t run_job(vitna_api_t* api, vitna_sink_t* sink, const pa
     j->ids = ids;
     j->ignored = ignored;
     j->max_new = max_new;
+    j->prompting = true;
     vitna_sb_init(&j->out);
     vitna_cond_init(&j->cv);
     j->sink.write = job_write;
@@ -2370,7 +2571,7 @@ vitna_api_t* vitna_api_create(vitna_llama_t* model, const vitna_tokenizer_t* tok
     api->model_id = (char*)malloc(n);
     api->row = (float*)malloc(model->cfg.vocab * sizeof(float));
     api->seqs = (seq_t*)calloc(model->seqs, sizeof(seq_t));
-    if (!api->model_id || !api->row || !api->seqs || !samplers || !round_capacity(api, 0)) {
+    if (!api->model_id || !api->row || !api->seqs || !samplers || !vitna_radix_tree_init(&api->radix) || !round_capacity(api, 0)) {
         vitna_api_free(api);
         return NULL;
     }
@@ -2505,6 +2706,7 @@ void vitna_api_free(vitna_api_t* api) {
     if (api->seqs) {
         for (size_t s = 0; s < api->model->seqs; s++) vitna_token_list_free(&api->seqs[s].cached);
     }
+    vitna_radix_tree_free(&api->radix);
     for (size_t i = 0; i < MASK_CACHE; i++) free(api->masks[i].allowed);
     free(api->seqs);
     free(api->rows);
@@ -3088,6 +3290,7 @@ static vitna_api_result_t generate_route(vitna_api_t* api, api_kind_t kind, cons
     char jerr[160];
     vitna_json_doc_t* doc = vitna_json_parse(body ? body : "", body_len, jerr, sizeof(jerr));
     params_t p;
+    memset(&p, 0, sizeof(p));
     vitna_strbuf_t ignored, prompt, prefill;
     vitna_token_list_t ids = {0};
     vitna_token_list_t forced = {0};
@@ -3131,6 +3334,7 @@ static vitna_api_result_t generate_route(vitna_api_t* api, api_kind_t kind, cons
 fail:
     r.status = respond_error_as(sink, &e, kind);
 done:
+    vitna_jschema_free(p.jschema);
     vitna_token_list_free(&ids);
     vitna_token_list_free(&forced);
     vitna_sb_free(&ignored);
@@ -3180,6 +3384,7 @@ static vitna_api_result_t count_tokens_route(vitna_api_t* api, api_kind_t kind, 
 fail:
     r.status = respond_error_as(sink, &e, kind);
 done:
+    vitna_jschema_free(p.jschema);
     vitna_token_list_free(&ids);
     vitna_sb_free(&prompt);
     vitna_sb_free(&prefill);

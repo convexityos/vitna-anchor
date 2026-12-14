@@ -1221,6 +1221,45 @@ size_t vitna_llama_gpu_kv_layers(const vitna_llama_t* m) {
     return 0;
 }
 
+bool vitna_llama_copy_prefix(vitna_llama_t* m, size_t dst_seq, size_t src_seq, size_t n_tokens) {
+    if (!m || dst_seq >= m->seqs || src_seq >= m->seqs || n_tokens > m->past[src_seq] || n_tokens > m->ctx || m->device_lost) {
+        return false;
+    }
+    if (dst_seq == src_seq) {
+        m->past[dst_seq] = n_tokens;
+        return true;
+    }
+    if (n_tokens == 0) {
+        m->past[dst_seq] = 0;
+        return true;
+    }
+#if defined(VITNA_CUDA)
+    if (m->cuda) {
+        char err[512];
+        if (!vitna_cuda_copy_prefix(m->cuda, dst_seq, src_seq, n_tokens, err, sizeof(err))) {
+            cuda_failed(m, err);
+            return false;
+        }
+        m->past[dst_seq] = n_tokens;
+        return true;
+    }
+#endif
+    const vitna_llama_config_t* c = &m->cfg;
+    const size_t kv_dim = c->n_kv_heads * c->head_dim;
+    const size_t seq_layer_stride = m->ctx * kv_dim;
+    const size_t copy_bytes = n_tokens * kv_dim * sizeof(float);
+    for (size_t l = 0; l < c->n_layers; l++) {
+        float* dst_k = m->k_cache + (dst_seq * c->n_layers + l) * seq_layer_stride;
+        const float* src_k = m->k_cache + (src_seq * c->n_layers + l) * seq_layer_stride;
+        float* dst_v = m->v_cache + (dst_seq * c->n_layers + l) * seq_layer_stride;
+        const float* src_v = m->v_cache + (src_seq * c->n_layers + l) * seq_layer_stride;
+        memcpy(dst_k, src_k, copy_bytes);
+        memcpy(dst_v, src_v, copy_bytes);
+    }
+    m->past[dst_seq] = n_tokens;
+    return true;
+}
+
 typedef struct {
     const float* q;
     const float* kc;
