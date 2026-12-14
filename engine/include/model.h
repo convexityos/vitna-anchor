@@ -171,6 +171,10 @@ typedef struct {
      * another order than a token at a time's (model_cuda.cu, FAST_ROWS), and
      * single-token static-resident decode through fast quantized kernels. */
     bool gpu_fast;
+    /* --precision fast on CPU: quantized-activation Q8_K / Q8_0 AVX2 integer
+     * dot products (maddubs) for Q4_K, Q5_K, Q6_K, and Q8_0 weights. Default
+     * false keeps --precision exact bit-for-bit identical to gguf-py. */
+    bool cpu_fast;
     /* Read by vitna_llama_use_cuda for a mixture of experts: require all
      * experts to be pre-uploaded and statically resident in GPU VRAM without
      * LRU cache thrashing (--gpu-experts-static). Even when false, static

@@ -976,6 +976,13 @@ typedef struct {
     size_t up_rb[VITNA_EXPERTS_USED_MAX];
     size_t down_rb[VITNA_EXPERTS_USED_MAX];
     const float* xn;
+    const vitna_q8k_block_t* xn_q8k;
+    const vitna_q8_0_block_t* xn_q8_0;
+    const vitna_q8k_block_t* act_q8k;
+    const vitna_q8_0_block_t* act_q8_0;
+    size_t act_q8k_stride;
+    size_t act_q8_0_stride;
+    bool fast;
     float* gate_buf;
     float* out_buf;
     size_t hidden;
@@ -992,8 +999,13 @@ static void moe_cpu_gu_task(void* arg, size_t task, size_t worker) {
     const size_t rows = r1 - r0;
     float* g = j->gate_buf + k * j->intermediate + r0;
     float u[MOE_CPU_ROW_CHUNK];
-    vitna_matvec((const uint8_t*)j->gate[k] + r0 * j->gate_rb[k], j->gate_dt[k], j->xn, g, rows, j->hidden);
-    vitna_matvec((const uint8_t*)j->up[k] + r0 * j->up_rb[k], j->up_dt[k], j->xn, u, rows, j->hidden);
+    if (j->fast) {
+        vitna_matvec_q8((const uint8_t*)j->gate[k] + r0 * j->gate_rb[k], j->gate_dt[k], j->xn_q8k, j->xn_q8_0, j->xn, g, rows, j->hidden);
+        vitna_matvec_q8((const uint8_t*)j->up[k] + r0 * j->up_rb[k], j->up_dt[k], j->xn_q8k, j->xn_q8_0, j->xn, u, rows, j->hidden);
+    } else {
+        vitna_matvec((const uint8_t*)j->gate[k] + r0 * j->gate_rb[k], j->gate_dt[k], j->xn, g, rows, j->hidden);
+        vitna_matvec((const uint8_t*)j->up[k] + r0 * j->up_rb[k], j->up_dt[k], j->xn, u, rows, j->hidden);
+    }
     vitna_silu_mul(g, u, g, rows);
 }
 
@@ -1004,8 +1016,16 @@ static void moe_cpu_down_task(void* arg, size_t task, size_t worker) {
     const size_t r0 = (task % j->per) * MOE_CPU_ROW_CHUNK;
     const size_t r1 = r0 + MOE_CPU_ROW_CHUNK < j->hidden ? r0 + MOE_CPU_ROW_CHUNK : j->hidden;
     const size_t rows = r1 - r0;
-    vitna_matvec((const uint8_t*)j->down[k] + r0 * j->down_rb[k], j->down_dt[k], j->gate_buf + k * j->intermediate,
-                 j->out_buf + k * j->hidden + r0, rows, j->intermediate);
+    const float* act_k = j->gate_buf + k * j->intermediate;
+    if (j->fast) {
+        const vitna_q8k_block_t* xk = j->act_q8k ? j->act_q8k + k * j->act_q8k_stride : NULL;
+        const vitna_q8_0_block_t* x8 = j->act_q8_0 ? j->act_q8_0 + k * j->act_q8_0_stride : NULL;
+        vitna_matvec_q8((const uint8_t*)j->down[k] + r0 * j->down_rb[k], j->down_dt[k], xk, x8, act_k,
+                        j->out_buf + k * j->hidden + r0, rows, j->intermediate);
+    } else {
+        vitna_matvec((const uint8_t*)j->down[k] + r0 * j->down_rb[k], j->down_dt[k], act_k,
+                     j->out_buf + k * j->hidden + r0, rows, j->intermediate);
+    }
 }
 
 /* Layer l's mixture of experts for the token at pos: m->xn in, m->proj out.
@@ -1040,14 +1060,17 @@ static bool mixture_of_experts(vitna_llama_t* m, const vitna_llama_layer_t* L, s
     memset(m->proj, 0, H * sizeof(float));
     if (m->cpu_pool && m->cpu_threads > 1 && m->moe_gate_buf && m->moe_out_buf) {
         moe_cpu_job_t job;
+        memset(&job, 0, sizeof(job));
         job.xn = m->xn;
         job.gate_buf = m->moe_gate_buf;
         job.out_buf = m->moe_out_buf;
         job.hidden = H;
         job.intermediate = I;
+        job.fast = m->cpu_fast;
         /* Prime SIMD dispatch on caller before worker threads run. */
         (void)vitna_matvec_path();
         vitna_to_f32(NULL, VITNA_DTYPE_Q8_0, NULL, 0);
+        bool gu_need_k = false, gu_need_8 = false, dn_need_k = false, dn_need_8 = false;
         for (size_t k = 0; k < K; k++) {
             const vitna_expert_t* x = &L->experts[order[k]];
             job.gate[k] = m->stream ? data[k].part[0] : x->gate.data;
@@ -1059,11 +1082,64 @@ static bool mixture_of_experts(vitna_llama_t* m, const vitna_llama_layer_t* L, s
             job.gate_rb[k] = (size_t)vitna_row_bytes(x->gate.dtype, H);
             job.up_rb[k] = (size_t)vitna_row_bytes(x->up.dtype, H);
             job.down_rb[k] = (size_t)vitna_row_bytes(x->down.dtype, I);
+            if (m->cpu_fast) {
+                if (x->gate.dtype == VITNA_DTYPE_Q8_0 || x->up.dtype == VITNA_DTYPE_Q8_0) gu_need_8 = true;
+                if ((vitna_dtype_has_fast_cpu(x->gate.dtype) && x->gate.dtype != VITNA_DTYPE_Q8_0) ||
+                    (vitna_dtype_has_fast_cpu(x->up.dtype) && x->up.dtype != VITNA_DTYPE_Q8_0)) gu_need_k = true;
+                if (x->down.dtype == VITNA_DTYPE_Q8_0) dn_need_8 = true;
+                else if (vitna_dtype_has_fast_cpu(x->down.dtype)) dn_need_k = true;
+            }
         }
+        vitna_q8k_block_t xn_k_stack[64];
+        vitna_q8_0_block_t xn_8_stack[256];
+        vitna_q8k_block_t* xn_k = NULL;
+        vitna_q8_0_block_t* xn_8 = NULL;
+        if (gu_need_k && (H & 255) == 0) {
+            const size_t nb = H / 256;
+            xn_k = nb <= 64 ? xn_k_stack : (vitna_q8k_block_t*)malloc(nb * sizeof(vitna_q8k_block_t));
+            if (xn_k) vitna_quantize_q8k(m->xn, xn_k, H);
+        }
+        if (gu_need_8 && (H & 31) == 0) {
+            const size_t nb = H / 32;
+            xn_8 = nb <= 256 ? xn_8_stack : (vitna_q8_0_block_t*)malloc(nb * sizeof(vitna_q8_0_block_t));
+            if (xn_8) vitna_quantize_q8_0(m->xn, xn_8, H);
+        }
+        job.xn_q8k = xn_k;
+        job.xn_q8_0 = xn_8;
         job.per = (I + MOE_CPU_ROW_CHUNK - 1) / MOE_CPU_ROW_CHUNK;
         vitna_pool_run(m->cpu_pool, K * job.per, moe_cpu_gu_task, &job);
+
+        vitna_q8k_block_t act_k_stack[256];
+        vitna_q8_0_block_t act_8_stack[1024];
+        vitna_q8k_block_t* act_k = NULL;
+        vitna_q8_0_block_t* act_8 = NULL;
+        if (dn_need_k && (I & 255) == 0) {
+            const size_t stride_k = I / 256;
+            const size_t tot_k = K * stride_k;
+            act_k = tot_k <= 256 ? act_k_stack : (vitna_q8k_block_t*)malloc(tot_k * sizeof(vitna_q8k_block_t));
+            if (act_k) {
+                for (size_t k = 0; k < K; k++) vitna_quantize_q8k(m->moe_gate_buf + k * I, act_k + k * stride_k, I);
+                job.act_q8k = act_k;
+                job.act_q8k_stride = stride_k;
+            }
+        }
+        if (dn_need_8 && (I & 31) == 0) {
+            const size_t stride_8 = I / 32;
+            const size_t tot_8 = K * stride_8;
+            act_8 = tot_8 <= 1024 ? act_8_stack : (vitna_q8_0_block_t*)malloc(tot_8 * sizeof(vitna_q8_0_block_t));
+            if (act_8) {
+                for (size_t k = 0; k < K; k++) vitna_quantize_q8_0(m->moe_gate_buf + k * I, act_8 + k * stride_8, I);
+                job.act_q8_0 = act_8;
+                job.act_q8_0_stride = stride_8;
+            }
+        }
         job.per = (H + MOE_CPU_ROW_CHUNK - 1) / MOE_CPU_ROW_CHUNK;
         vitna_pool_run(m->cpu_pool, K * job.per, moe_cpu_down_task, &job);
+
+        if (xn_k && xn_k != xn_k_stack) free(xn_k);
+        if (xn_8 && xn_8 != xn_8_stack) free(xn_8);
+        if (act_k && act_k != act_k_stack) free(act_k);
+        if (act_8 && act_8 != act_8_stack) free(act_8);
         for (size_t k = 0; k < K; k++) {
             const float* eo = m->moe_out_buf + k * H;
             const float w = weights[k];
@@ -1080,10 +1156,17 @@ static bool mixture_of_experts(vitna_llama_t* m, const vitna_llama_layer_t* L, s
             const void* up = m->stream ? data[k].part[1] : x->up.data;
             const void* down = m->stream ? data[k].part[2] : x->down.data;
             const float w = weights[k];
-            vitna_matvec(gate, x->gate.dtype, m->xn, m->gate, x->gate.rows, x->gate.cols);
-            vitna_matvec(up, x->up.dtype, m->xn, m->up, x->up.rows, x->up.cols);
-            vitna_silu_mul(m->gate, m->up, m->gate, I);
-            vitna_matvec(down, x->down.dtype, m->gate, m->expert_out, x->down.rows, x->down.cols);
+            if (m->cpu_fast) {
+                vitna_matvec_fast(gate, x->gate.dtype, m->xn, m->gate, x->gate.rows, x->gate.cols);
+                vitna_matvec_fast(up, x->up.dtype, m->xn, m->up, x->up.rows, x->up.cols);
+                vitna_silu_mul(m->gate, m->up, m->gate, I);
+                vitna_matvec_fast(down, x->down.dtype, m->gate, m->expert_out, x->down.rows, x->down.cols);
+            } else {
+                vitna_matvec(gate, x->gate.dtype, m->xn, m->gate, x->gate.rows, x->gate.cols);
+                vitna_matvec(up, x->up.dtype, m->xn, m->up, x->up.rows, x->up.cols);
+                vitna_silu_mul(m->gate, m->up, m->gate, I);
+                vitna_matvec(down, x->down.dtype, m->gate, m->expert_out, x->down.rows, x->down.cols);
+            }
             for (size_t i = 0; i < H; i++) {
                 const float scaled = m->expert_out[i] * w;
                 m->proj[i] += scaled;
@@ -1160,6 +1243,10 @@ static bool moe_rows_on_gpu(vitna_llama_t* m, const vitna_cuda_row_t* rows, size
     const vitna_llama_config_t* c = &m->cfg;
     const size_t E = c->n_experts, K = c->n_experts_used;
     const bool static_res = vitna_cuda_moe_static_resident(m->cuda);
+    if (static_res && m->gpu_fast && m->trace_positions == 0 && m->pin_positions == 0 &&
+        vitna_cuda_moe_rows_static_capable(m->cuda, n)) {
+        return vitna_cuda_moe_rows_static(m->cuda, rows, n, logits, err, err_len);
+    }
     bool ok = true;
     for (size_t l = 0; ok && l < c->n_layers; l++) {
         const bool is_moe = m->layers[l].is_moe;
@@ -1362,7 +1449,8 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
                 { L->k.data, L->k.dtype, m->k, L->k.rows },
                 { L->v.data, L->v.dtype, m->v, L->v.rows },
             };
-            vitna_matvec_multi_pool(m->cpu_pool, qkv, 3, m->xn, H);
+            if (m->cpu_fast) vitna_matvec_multi_pool_fast(m->cpu_pool, qkv, 3, m->xn, H);
+            else vitna_matvec_multi_pool(m->cpu_pool, qkv, 3, m->xn, H);
         }
         if (c->qk_norm && c->qk_norm_per_head) {
             /* Qwen3: each head of q and k normalized alone, every head with
@@ -1388,7 +1476,8 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
                 attn_head_cpu(m->q + h * hd, kc, vc, m->scores, m->att + h * hd, pos, hd, kv_dim, h / group, scale);
             }
         }
-        vitna_matvec_pool(m->cpu_pool, L->o.data, L->o.dtype, m->att, m->proj, L->o.rows, L->o.cols);
+        if (m->cpu_fast) vitna_matvec_pool_fast(m->cpu_pool, L->o.data, L->o.dtype, m->att, m->proj, L->o.rows, L->o.cols);
+        else vitna_matvec_pool(m->cpu_pool, L->o.data, L->o.dtype, m->att, m->proj, L->o.rows, L->o.cols);
         for (size_t i = 0; i < H; i++) m->x[i] += m->proj[i];
 
         /* MLP */
@@ -1402,9 +1491,11 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
                     { L->shared_expert.gate.data, L->shared_expert.gate.dtype, m->gate, sh_i },
                     { L->shared_expert.up.data, L->shared_expert.up.dtype, m->up, sh_i },
                 };
-                vitna_matvec_multi_pool(m->cpu_pool, sh_gu, 2, m->xn, H);
+                if (m->cpu_fast) vitna_matvec_multi_pool_fast(m->cpu_pool, sh_gu, 2, m->xn, H);
+                else vitna_matvec_multi_pool(m->cpu_pool, sh_gu, 2, m->xn, H);
                 vitna_silu_mul(m->gate, m->up, m->gate, sh_i);
-                vitna_matvec_pool(m->cpu_pool, L->shared_expert.down.data, L->shared_expert.down.dtype, m->gate, m->proj, H, sh_i);
+                if (m->cpu_fast) vitna_matvec_pool_fast(m->cpu_pool, L->shared_expert.down.data, L->shared_expert.down.dtype, m->gate, m->proj, H, sh_i);
+                else vitna_matvec_pool(m->cpu_pool, L->shared_expert.down.data, L->shared_expert.down.dtype, m->gate, m->proj, H, sh_i);
                 if (L->has_shared_gate) {
                     float g_logit = 0.0f;
                     vitna_matvec(L->shared_gate.data, L->shared_gate.dtype, m->xn, &g_logit, 1, H);
@@ -1419,9 +1510,11 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
                 { L->gate.data, L->gate.dtype, m->gate, d_i },
                 { L->up.data, L->up.dtype, m->up, d_i },
             };
-            vitna_matvec_multi_pool(m->cpu_pool, gu, 2, m->xn, H);
+            if (m->cpu_fast) vitna_matvec_multi_pool_fast(m->cpu_pool, gu, 2, m->xn, H);
+            else vitna_matvec_multi_pool(m->cpu_pool, gu, 2, m->xn, H);
             vitna_silu_mul(m->gate, m->up, m->gate, d_i);
-            vitna_matvec_pool(m->cpu_pool, L->down.data, L->down.dtype, m->gate, m->proj, H, d_i);
+            if (m->cpu_fast) vitna_matvec_pool_fast(m->cpu_pool, L->down.data, L->down.dtype, m->gate, m->proj, H, d_i);
+            else vitna_matvec_pool(m->cpu_pool, L->down.data, L->down.dtype, m->gate, m->proj, H, d_i);
             for (size_t i = 0; i < H; i++) m->x[i] += m->proj[i];
         }
     }
@@ -1429,7 +1522,8 @@ bool vitna_llama_step(vitna_llama_t* m, size_t seq, int32_t token, float* logits
     m->past[seq] = pos + 1;
     if (logits) {
         vitna_rmsnorm(m->x, m->final_norm, m->xn, H, c->rms_eps);
-        vitna_matvec_pool(m->cpu_pool, m->lm_head.data, m->lm_head.dtype, m->xn, logits, m->lm_head.rows, m->lm_head.cols);
+        if (m->cpu_fast) vitna_matvec_pool_fast(m->cpu_pool, m->lm_head.data, m->lm_head.dtype, m->xn, logits, m->lm_head.rows, m->lm_head.cols);
+        else vitna_matvec_pool(m->cpu_pool, m->lm_head.data, m->lm_head.dtype, m->xn, logits, m->lm_head.rows, m->lm_head.cols);
     }
     return true;
 }

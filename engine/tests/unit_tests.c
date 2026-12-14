@@ -956,6 +956,78 @@ static void test_matvec_pool(void) {
     }
 }
 
+static void test_matvec_fast(void) {
+    const vitna_dtype_t dtypes[] = {
+        VITNA_DTYPE_Q4_K, VITNA_DTYPE_Q5_K, VITNA_DTYPE_Q6_K, VITNA_DTYPE_Q8_0
+    };
+    const size_t thread_counts[] = { 1, 2, 4, 8 };
+    const size_t rows = 131, cols = 512;
+    float* x = (float*)malloc(cols * sizeof(float));
+    float* exact = (float*)malloc(rows * sizeof(float));
+    float* fast1 = (float*)malloc(rows * sizeof(float));
+    float* got = (float*)malloc(rows * sizeof(float));
+    for (size_t c = 0; c < cols; c++) x[c] = rnd_f(-2.0f, 2.0f);
+
+    for (size_t d = 0; d < sizeof(dtypes) / sizeof(dtypes[0]); d++) {
+        const vitna_dtype_t dt = dtypes[d];
+        uint8_t* w = random_matrix(dt, rows, cols);
+        vitna_matvec(w, dt, x, exact, rows, cols);
+        vitna_matvec_fast(w, dt, x, fast1, rows, cols);
+        double max_err = 0.0, max_ref = 1e-6;
+        for (size_t r = 0; r < rows; r++) {
+            const double e = fabs((double)fast1[r] - (double)exact[r]);
+            if (e > max_err) max_err = e;
+            if (fabs((double)exact[r]) > max_ref) max_ref = fabs((double)exact[r]);
+        }
+        const double rel = max_err / max_ref;
+        CHECK(rel < 0.02, "vitna_matvec_fast %s %zux%zu close to exact (rel %.4f)", vitna_dtype_name(dt), rows, cols, rel);
+
+        bool all_exact = true;
+        for (size_t tc = 0; tc < sizeof(thread_counts) / sizeof(thread_counts[0]); tc++) {
+            vitna_pool_t* pool = vitna_pool_create(thread_counts[tc]);
+            memset(got, 0xFF, rows * sizeof(float));
+            vitna_matvec_pool_fast(pool, w, dt, x, got, rows, cols);
+            if (memcmp(got, fast1, rows * sizeof(float)) != 0) all_exact = false;
+            vitna_pool_free(pool);
+        }
+        CHECK(all_exact, "vitna_matvec_pool_fast %s %zux%zu is bit-identical on 1, 2, 4, 8 threads", vitna_dtype_name(dt), rows, cols);
+        free(w);
+    }
+
+    /* Mixed-dtype multi-output fast pool matches single-threaded fast matvec bit-for-bit. */
+    {
+        const size_t rq = 128, rk = 64, rv = 64;
+        uint8_t* wq = random_matrix(VITNA_DTYPE_Q4_K, rq, cols);
+        uint8_t* wk = random_matrix(VITNA_DTYPE_Q8_0, rk, cols);
+        uint8_t* wv = random_matrix(VITNA_DTYPE_Q6_K, rv, cols);
+        float* fq = (float*)malloc(rq * sizeof(float));
+        float* fk = (float*)malloc(rk * sizeof(float));
+        float* fv = (float*)malloc(rv * sizeof(float));
+        float* gq = (float*)malloc(rq * sizeof(float));
+        float* gk = (float*)malloc(rk * sizeof(float));
+        float* gv = (float*)malloc(rv * sizeof(float));
+        vitna_matvec_fast(wq, VITNA_DTYPE_Q4_K, x, fq, rq, cols);
+        vitna_matvec_fast(wk, VITNA_DTYPE_Q8_0, x, fk, rk, cols);
+        vitna_matvec_fast(wv, VITNA_DTYPE_Q6_K, x, fv, rv, cols);
+        const vitna_matvec_out_t outs[3] = {
+            { wq, VITNA_DTYPE_Q4_K, gq, rq },
+            { wk, VITNA_DTYPE_Q8_0, gk, rk },
+            { wv, VITNA_DTYPE_Q6_K, gv, rv },
+        };
+        vitna_pool_t* pool = vitna_pool_create(4);
+        vitna_matvec_multi_pool_fast(pool, outs, 3, x, cols);
+        vitna_pool_free(pool);
+        CHECK(memcmp(gq, fq, rq * sizeof(float)) == 0 &&
+              memcmp(gk, fk, rk * sizeof(float)) == 0 &&
+              memcmp(gv, fv, rv * sizeof(float)) == 0,
+              "vitna_matvec_multi_pool_fast mixed Q4_K/Q8_0/Q6_K matches single-thread bit-for-bit");
+        free(wq); free(wk); free(wv);
+        free(fq); free(fk); free(fv);
+        free(gq); free(gk); free(gv);
+    }
+    free(x); free(exact); free(fast1); free(got);
+}
+
 static void test_route_softmax_exact(void) {
     float logits[64];
     for (int i = 0; i < 64; i++) logits[i] = rnd_f(-4.0f, 4.0f);
@@ -3045,6 +3117,7 @@ int main(void) {
     test_conversions();
     test_matvec();
     test_matvec_pool();
+    test_matvec_fast();
     test_route_softmax_exact();
     test_rope();
     test_rmsnorm_and_swiglu();

@@ -8,7 +8,7 @@
 
 ### Highlights (v0.4 buildout)
 
-- **Qwen3-30B-A3B on an 8 GB GPU (1.6x-2.8x faster decode than `llama.cpp`) and static-resident on 24 GB GPUs:** Measured on an NVIDIA GeForce RTX 3070 8 GB against `llama.cpp` at its best `-ncmoe` setting on the same BF16, Q8_0, and Q4_K_M files ([measured below](#speed-beside-llamacpp)), and verified static-resident in VRAM on an AWS EC2 `g6.2xlarge` NVIDIA L4 24 GB (`75.7` tok/s decode, `1,245` tok/s 512-token prefill; `OLMoE-1B-7B` at `226.9` tok/s static VRAM; [measured below](#aws-ec2-l4-benchmarks-v04)).
+- **Qwen3-30B-A3B on an 8 GB GPU (1.6x-2.8x faster decode than `llama.cpp`) and parity static-resident on 24 GB GPUs:** Measured on an NVIDIA GeForce RTX 3070 8 GB against `llama.cpp` at its best `-ncmoe` setting on the same BF16, Q8_0, and Q4_K_M files ([measured below](#speed-beside-llamacpp)), and verified static-resident in VRAM on an AWS EC2 `g6.2xlarge` NVIDIA L4 24 GB (`103.4` tok/s decode vs `llama.cpp` `104.9`, `3,204` tok/s 512-token prefill vs `3,320`; `OLMoE-1B-7B` at `272.5` tok/s decode vs `271.2` and `11,165` tok/s 512-token prefill vs `11,094`; 8-thread CPU decode at `49.3` / `18.2` tok/s vs `50.1` / `18.3`, with default `--precision exact` kept 100% bit-exact; [measured below](#aws-ec2-l4-benchmarks-v04)).
 - **32K long context with host-memory KV offload:** Reads 32,768-token prompts at 521 tok/s (`--precision fast`, 1,014 tok/s at 4K) with bit-identical logits in exact mode ([measured below](#faster-prompts-in-less-precision)).
 - **Native Anthropic `/v1/messages` + OpenAI `/v1/responses` + `/v1/chat/completions` + `/v1/embeddings` + `/v1/rerank`:** Includes native C11 JSON Schema constrained decoding (`response_format` and Responses `text.format`), cross-sequence Radix prefix KV sharing across concurrent `--parallel` requests, CUDA/HIP encoder & cross-encoder reranking (`bge-small-en-v1.5` at `23,961` tok/s and `bge-reranker-v2-m3` 568M XLM-RoBERTa at `2,129` tok/s on NVIDIA L4), and Claude Code / Codex verified tool calls ([details](#how-gate-a11-was-checked)).
 - **Next-gen MoE + multi-GPU pipeline execution + quantized GGUF:** Supports `F32`, `BF16`, `F16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, and `Q6_K`, multi-shard GGUF files, shared experts (`qwen2_moe`, `deepseek_v2`, `deepseek_v3` standard GQA), mixed dense/MoE layer schedules, sigmoid routing with `e_score_correction_bias`, multi-GPU pipeline splitting (`--device cuda:<ids>`, `--gpu-split`), multi-threaded CPU decode (`--threads`), and SHA-256 checkpoint attestation (`--attest-checkpoint`).
@@ -815,7 +815,23 @@ AirLLM keeps nothing on the GPU from one token to the next: each token loads eve
 
 Measured on 2026-12-14 on an AWS EC2 `g6.2xlarge` instance (AMD EPYC 7R13, 4 physical cores / 8 vCPUs, 30 GiB RAM, NVIDIA L4 with 23,034 MiB VRAM, compute capability 8.9, driver 620.70.10, CUDA 13.5, Ubuntu Linux) beside `llama.cpp` built from source with CUDA `sm_89` at commit `6f57741`. Every benchmark ran 3 timed iterations; Anchor reports the median of 3 runs and `llama-bench` reports its mean of 3 runs.
 
-**Static-resident CUDA MoE decode and prefill on NVIDIA L4.** With 23,034 MiB of VRAM, both `OLMoE-1B-7B` Q4_K_M (`1,024` experts, `3,720 MiB`) and `Qwen3-30B-A3B` Q4_K_M (`6,144` experts, `16,740 MiB`) fit statically inside L4 VRAM (`--gpu-experts-static`) with zero runtime PCIe expert copies.
+**Static-resident CUDA MoE decode and prefill on NVIDIA L4 (parity optimization pass).** Under `--precision fast`, static-resident decode pairs vectorized `Q4_K`/`Q6_K` `dp4a` matvecs with fused SwiGLU, single-warp QK-norm/RoPE, and CUDA graphs, while prompt prefill uses native `sm_89` INT8 Tensor Core MMQ (`mma.sync.aligned.m16n8k32`/`m16n8k16`), deterministic Stream-K with 4-way parallel fixup, dual-B fused `SiLU(g)*u` to `Q8_1` single-launch expert GEMMs, and ballot-based parallel MoE bucketing. Default `--precision exact` remains 100% bit-for-bit identical across all 6 CUDA modes. On a 758-token real prose prompt with `Qwen3-30B-A3B` Q4_K_M, `--precision fast` prefilled at `3,498` tokens a second (`216.7` ms) with `16/16` greedy tokens identical to `--precision exact` and last-prompt-position KL divergence `5.77e-5`.
+
+| Workload (`Q4_K_M`, CUDA) | Anchor `--precision exact` | Anchor `--precision fast` | `llama.cpp` `6f57741` (`-ngl 99 -fa 1 -t 8`) | Share of `llama.cpp` |
+|---|---|---|---|---|
+| `OLMoE-1B-7B` decode (128 tokens) | `215.0` tokens a second | `272.5` tokens a second | `271.2` tokens a second | `100.5%` |
+| `Qwen3-30B-A3B` decode (128 tokens) | `75.3` tokens a second | `103.4` tokens a second | `104.9` tokens a second | `98.6%` |
+| `OLMoE-1B-7B` prefill (512 tokens) | `1,216` tokens a second | `11,165` tokens a second | `11,094` tokens a second | `100.6%` |
+| `Qwen3-30B-A3B` prefill (512 tokens) | `395.6` tokens a second | `3,204` tokens a second | `3,320` tokens a second | `96.5%` |
+
+**Multi-threaded CPU decode with `--precision fast` (`--threads 8` vs `--precision exact` vs `llama.cpp`).** Measured on the same AWS EC2 `g6.2xlarge` AMD EPYC 7R13 (4 physical cores / 8 vCPUs, AVX2+FMA). Under `--precision fast`, quantized CPU decode uses `Q8_K`/`Q8_0` integer AVX2 dot products (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`) with an atomic spin-barrier thread pool, while `--precision exact` stays bit-for-bit identical across `--threads 1` and `--threads 8`.
+
+| Model (`Q4_K_M`, CPU) | Anchor `--threads 8 --precision exact` | Anchor `--threads 8 --precision fast` | `llama.cpp` `6f57741` (`-ngl 0 -t 8`) | Share of `llama.cpp` |
+|---|---|---|---|---|
+| `OLMoE-1B-7B` (32 tokens) | `17.7` tokens a second | `49.3` tokens a second | `50.1` tokens a second | `98.3%` |
+| `Qwen3-30B-A3B` (16 tokens) | `7.13` tokens a second | `18.2` tokens a second | `18.3` tokens a second | `99.4%` |
+
+**Initial v0.4 L4 baseline (before the parity optimization pass).** With 23,034 MiB of VRAM, both `OLMoE-1B-7B` Q4_K_M (`1,024` experts, `3,720 MiB`) and `Qwen3-30B-A3B` Q4_K_M (`6,144` experts, `16,740 MiB`) fit statically inside L4 VRAM (`--gpu-experts-static`) with zero runtime PCIe expert copies.
 
 | Workload (`Q4_K_M`, CUDA) | Anchor `--precision exact` | Anchor `--precision fast` | `llama.cpp` `6f57741` (`-ngl 99 -fa 1 -t 8`) |
 |---|---|---|---|
@@ -823,7 +839,7 @@ Measured on 2026-12-14 on an AWS EC2 `g6.2xlarge` instance (AMD EPYC 7R13, 4 phy
 | `Qwen3-30B-A3B` decode (128 tokens) | `75.0` tokens a second | `75.7` tokens a second | `105.3` tokens a second |
 | `Qwen3-30B-A3B` prefill (512 tokens) | `391.5` tokens a second | `1,245` tokens a second (`3.18x` vs exact) | `3,376` tokens a second |
 
-**Multi-threaded CPU decode (`--threads 8` vs `--threads 1` vs `llama.cpp`).** Measured on the same AWS EC2 `g6.2xlarge` AMD EPYC 7R13 (4 physical cores / 8 vCPUs, AVX2+FMA). Output logits are bit-for-bit identical across `--threads 1` and `--threads 8`.
+**Initial v0.4 multi-threaded CPU baseline (`--threads 8` vs `--threads 1` vs `llama.cpp`).** Measured on the same AWS EC2 `g6.2xlarge` AMD EPYC 7R13 (4 physical cores / 8 vCPUs, AVX2+FMA). Output logits are bit-for-bit identical across `--threads 1` and `--threads 8`.
 
 | Model (`Q4_K_M`, CPU) | Anchor `--threads 1` | Anchor `--threads 8` | Speedup vs 1 thread | `llama.cpp` `6f57741` (`-ngl 0 -t 8`) |
 |---|---|---|---|---|
@@ -847,8 +863,8 @@ The figures that mark how the engine has moved, from each speed section above, a
 
 - **SHA-256 checkpoint attestation (`--attest-checkpoint`, PR #61):** Serves the active weight digest on `GET /health` (`"checkpoint_sha256"`) and `x-vitna-checkpoint-sha256` response headers for regulated on-premises audits. See [`docs/ATTESTATION.md`](docs/ATTESTATION.md).
 - **Apple Silicon Metal backend spike:** Engineering assessment and Conditional-Go phased plan against `engine/src/model_cuda.cu`, held until an Apple Silicon hardware test runner is attached. See [`docs/METAL_SPIKE.md`](docs/METAL_SPIKE.md).
-- **Multi-threaded CPU decode (`--threads <n>`):** `run`, `generate`, `logits`, and `serve` accept `--threads <n>` to execute dense projections, attention heads, MoE expert projections, and `lm_head` across a persistent reusable OS thread pool partitioned by output rows, preserving bit-for-bit identical logits to `--threads 1` across all supported dtypes (`F32`, `BF16`, `F16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`).
-- **Static-resident CUDA MoE fast path (`--gpu-experts-static`):** When all mapped experts of an MoE checkpoint fit inside the GPU VRAM budget (auto-engaged by default, or enforced fail-closed via `--gpu-experts-static`), experts are pre-uploaded once on load into tightly packed per-layer device buffers and decoded with on-device routing and CUDA graphs (zero runtime PCIe copies or per-layer host syncs). `--precision exact` remains byte-for-byte identical to LRU and `--cpu-experts`, while `--precision fast` engages pre-quantized `Q8_1` hardware `dp4a` quantized matvecs (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
+- **Multi-threaded CPU decode (`--threads <n>`):** `run`, `generate`, `logits`, and `serve` accept `--threads <n>` to execute dense projections, attention heads, MoE expert projections, and `lm_head` across a persistent reusable OS thread pool with atomic spin-barriers partitioned by output rows, preserving bit-for-bit identical logits to `--threads 1` under `--precision exact` across all supported dtypes (`F32`, `BF16`, `F16`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), and adding quantized `Q8_K`/`Q8_0` AVX2 integer dot-product matvecs under `--precision fast`.
+- **Static-resident CUDA MoE fast path (`--gpu-experts-static`):** When all mapped experts of an MoE checkpoint fit inside the GPU VRAM budget (auto-engaged by default, or enforced fail-closed via `--gpu-experts-static`), experts are pre-uploaded once on load into tightly packed per-layer device buffers and decoded with on-device routing and CUDA graphs (zero runtime PCIe copies or per-layer host syncs). `--precision exact` remains byte-for-byte identical to LRU and `--cpu-experts`, while `--precision fast` engages vectorized `Q8_1` hardware `dp4a` quantized decode matvecs (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) and native `sm_80+` INT8 Tensor Core MMQ prefill with deterministic Stream-K and single-launch MoE expert GEMMs.
 - **Head-to-head benchmark harness (`scripts/bench-llama-head-to-head.mjs`):** Supports `--engine llama.cpp|ik-llama|ktransformers|all` (with `--ik-llama-bench`, `--ik-llama-cli`, `--ik-llama-args`, `--ktransformers-cmd`, `--ktransformers-python`, `--precision`, `--gpu-experts-static`, and `--threads`) and emits `bench/history.json`-compatible structured JSON via `--json`.
 
 ## License

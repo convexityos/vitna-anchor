@@ -96,9 +96,10 @@ static void print_usage(const char* prog) {
     printf("--gpu-kv-layers <n>, with --device cuda, keeps the key-value cache of a mixture of experts' first n layers on\n");
     printf("the GPU and the others' in page-locked host memory (default: as many on the GPU as it has room for beside\n");
     printf("the rest of the model and the least expert cache); the logits are the same, bit for bit, whatever n is.\n");
-    printf("--precision exact|fast, with --device cuda, for a mixture of experts: fast runs a prompt's chunks of 64\n");
-    printf("tokens or more through tiled matrix products and static-resident decode through fast quantized kernels,\n");
-    printf("whose sums run in another order, so its logits are close to exact's and not the same bits (default: exact).\n");
+    printf("--precision exact|fast selects arithmetic precision (default: exact). On CPU, fast uses quantized-activation\n");
+    printf("integer dot products for quantized weights (Q4_K/Q5_K/Q6_K/Q8_0). With --device cuda on a mixture of experts,\n");
+    printf("fast runs prompt chunks through tiled Tensor Core products and static-resident decode through dp4a kernels,\n");
+    printf("whose sums run in another order, so its logits are close to exact's and not the same bits.\n");
     printf("--ids-file <file> and --prompt-file <file> read --ids or --prompt from a file, for a prompt longer than\n");
     printf("a command line holds.\n\n");
     printf("run       prints the prompt's continuation as it is generated\n");
@@ -1000,12 +1001,13 @@ static bool load_model(const args_t* a, vitna_llama_t* m) {
         m->gpu_kv_layers = a->gpu_kv_layers;
     }
     if (a->fast) {
-        if (!m->cfg.n_experts) {
+        if (wants_cuda(a) && !m->cfg.n_experts) {
             fprintf(stderr, "--precision fast: this model has no experts, and its prompts run as tiled products already\n");
             vitna_llama_free(m);
             return false;
         }
-        m->gpu_fast = true;
+        m->gpu_fast = wants_cuda(a);
+        m->cpu_fast = !wants_cuda(a);
     }
     /* Asked for the GPU, the model runs there or not at all. A mixture of
      * experts copies its experts there from the cache above, if there is one. */
@@ -2103,10 +2105,6 @@ int main(int argc, char** argv) {
     }
     if (a.gpu_split && !wants_cuda(&a)) {
         fprintf(stderr, "--gpu-split needs --device cuda\n");
-        return 1;
-    }
-    if (a.fast && !wants_cuda(&a)) {
-        fprintf(stderr, "--precision fast needs --device cuda\n");
         return 1;
     }
     if (a.device && strcmp(a.device, "cpu") != 0) {
