@@ -1568,6 +1568,8 @@ static int cmd_weights_sha256(const args_t* a) {
     const vitna_llama_config_t* c = &m.cfg;
     size_t widest = c->hidden;
     if (c->intermediate > widest) widest = c->intermediate;
+    if (c->dense_intermediate > widest) widest = c->dense_intermediate;
+    if (c->shared_intermediate > widest) widest = c->shared_intermediate;
     if (c->n_heads * c->head_dim > widest) widest = c->n_heads * c->head_dim;
     float* row = (float*)malloc(widest * sizeof(float));
     if (!row) { vitna_llama_free(&m); fprintf(stderr, "out of memory\n"); return 1; }
@@ -1592,7 +1594,7 @@ static int cmd_weights_sha256(const args_t* a) {
             print_digest_floats(&first, NAMED("self_attn.q_norm.weight"), L->q_norm, c->qk_norm_per_head ? c->head_dim : c->n_heads * c->head_dim);
             print_digest_floats(&first, NAMED("self_attn.k_norm.weight"), L->k_norm, c->qk_norm_per_head ? c->head_dim : c->n_kv_heads * c->head_dim);
         }
-        if (c->n_experts) {
+        if (L->is_moe) {
             print_matrix(&first, NAMED("mlp.gate.weight"), &L->router, &x);
             static const char* parts[] = { "gate_proj", "up_proj", "down_proj" };
             for (int p = 0; p < 3; p++) {
@@ -1604,6 +1606,12 @@ static int cmd_weights_sha256(const args_t* a) {
                 }
                 snprintf(name, sizeof(name), "model.layers.%zu.mlp.experts.%s.weight", l, parts[p]);
                 print_digest(&first, name, &h);
+            }
+            if (L->has_shared_expert) {
+                print_matrix(&first, NAMED("mlp.shared_expert.gate_proj.weight"), &L->shared_expert.gate, &x);
+                print_matrix(&first, NAMED("mlp.shared_expert.up_proj.weight"), &L->shared_expert.up, &x);
+                print_matrix(&first, NAMED("mlp.shared_expert.down_proj.weight"), &L->shared_expert.down, &x);
+                if (L->has_shared_gate) print_matrix(&first, NAMED("mlp.shared_expert_gate.weight"), &L->shared_gate, &x);
             }
         } else {
             print_matrix(&first, NAMED("mlp.gate_proj.weight"), &L->gate, &x);

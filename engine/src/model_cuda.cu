@@ -211,12 +211,17 @@ typedef struct {
 } dmat_t;
 
 typedef struct {
-    dmat_t q, k, v, o, gate, up, down;  /* gate, up and down for a dense model */
+    dmat_t q, k, v, o, gate, up, down;  /* gate, up and down for dense layers */
     const float* attn_norm;
     const float* mlp_norm;
     const float* q_norm;  /* QK-norm, or NULL */
     const float* k_norm;
+    bool is_moe;          /* true for MoE layers, false for dense layers */
+    bool has_shared_expert;
+    bool has_shared_gate;
     dmat_t router;        /* a mixture of experts */
+    const float* router_bias; /* optional e_score_correction_bias [n_experts] */
+    dmat_t sh_gate, sh_up, sh_down, sh_gate_inp; /* optional shared expert + sigmoid gate */
     vitna_dtype_t e_gu, e_down; /* its experts' gate and up, and their down: one dtype each for the whole layer */
 } dlayer_t;
 
@@ -308,7 +313,8 @@ struct vitna_cuda_model {
     char name[320];
     int max_blocks;         /* a grid's cap: eight blocks per multiprocessor */
 
-    int n_layers, hidden, intermediate, n_heads, n_kv_heads, head_dim, vocab, ctx;
+    int n_layers, hidden, intermediate, dense_intermediate, shared_intermediate, max_intermediate;
+    int n_heads, n_kv_heads, head_dim, vocab, ctx;
     float eps, scale;
 
     void* arena;            /* one allocation, carved into everything below */
@@ -368,12 +374,15 @@ struct vitna_cuda_model {
     bool moe;
     bool qk_norm;
     bool qk_head_norm;      /* QK-norm a head at a time (Qwen3), else across the heads (OLMoE) */
-    bool renormalize;       /* norm_topk_prob (Qwen3), for on-device static routing */
+    bool renormalize;       /* norm_topk_prob, for on-device static routing */
+    bool sigmoid_routing;   /* scoring_func "sigmoid", for on-device static routing */
+    float routed_scaling_factor;
     int n_experts, n_used;
     float* k_raw;           /* QK-norm: a token's keys before it, n_kv_heads * head_dim */
     float* router_out;      /* [2][n_experts]: a layer's router logits, then the next layer's guess */
     float* host_router;     /* pinned, the same */
     float* moe_act;         /* [n_used][intermediate]: silu(gate) * up, expert by expert */
+    float* sh_gate_buf;     /* [MOE_ROWS]: per-row sigmoid scale for shared_expert_gate */
     int32_t* d_sel_ids;     /* [EXPERTS_MAX]: on-device selected experts for static-resident step */
     float* d_sel_w;         /* [EXPERTS_MAX]: on-device selected expert weights for static-resident step */
     unsigned char* d_q8_vec; /* pre-quantized Q8_1 activation vector for --precision fast static decode */
@@ -2213,22 +2222,75 @@ __global__ void experts_mix_kernel(const float* __restrict__ y, mix_t m, float* 
 
 /* --- Static-resident MoE decode kernels (zero host-sync, CUDA-graph capturable) --- */
 
-/* On-device top-k + exact softmax routing matching model.c's route() + exact.c's
- * vitna_route_softmax_exact() bit for bit. For E <= THREADS, loads logits once
- * to shared memory, computes block max and all E vitna_exp_dev values in parallel
- * across the block, then executes the sequential sum and top-k tie-break in
- * shared memory on thread 0 so IEEE rounding order is preserved bit for bit. */
-__global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_t* __restrict__ out_ids,
-                                        float* __restrict__ out_w, int E, int K, int renormalize) {
-    __shared__ float s_logits[THREADS];
-    __shared__ float s_exp[THREADS];
+/* Exact-activation MLP gate + up + SiLU (using expert_act / vitna_exp_dev) for
+ * dense layers and shared experts inside MoE models, matching multi-row bit for bit. */
+template <vitna_dtype_t DT>
+__global__ void mlp_in_exact_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                    const void* __restrict__ wg, const void* __restrict__ wu, float* __restrict__ act,
+                                    int hidden, int intermediate) {
+    extern __shared__ float4 shared4[];
+    __shared__ float red[WARPS];
+    float* xs = reinterpret_cast<float*>(shared4);
+    norm_to_shared(x, norm_w, xs, hidden, eps, red);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = blockIdx.x * WARPS + warp; r < intermediate; r += gridDim.x * WARPS) {
+        const float g = row_dot<DT>(wg, r, hidden, xs, lane);
+        const float u = row_dot<DT>(wu, r, hidden, xs, lane);
+        if (lane == 0) act[r] = expert_act(g, u);
+    }
+}
+
+/* Single-token shared_expert_gate scalar: out[0] = sigmoid(dot(w_gate[0], rmsnorm(x))). */
+template <vitna_dtype_t DT>
+__global__ void shared_gate_scalar_kernel(const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                          const void* __restrict__ wg, float* __restrict__ out_scale, int hidden) {
+    extern __shared__ float4 shared4[];
+    __shared__ float red[WARPS];
+    float* xs = reinterpret_cast<float*>(shared4);
+    norm_to_shared(x, norm_w, xs, hidden, eps, red);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp == 0) {
+        const float dot = row_dot<DT>(wg, 0, hidden, xs, lane);
+        if (lane == 0) out_scale[0] = __fdiv_rn(1.0f, __fadd_rn(1.0f, vitna_exp_dev(-dot)));
+    }
+}
+
+/* y[r] += (scale_ptr ? *scale_ptr : 1.0f) * dot(w[r], x), matching matvec_add_kernel. */
+template <vitna_dtype_t DT>
+__global__ void matvec_add_scaled_kernel(const void* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+                                         const float* __restrict__ scale_ptr, int rows, int cols) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float sc = scale_ptr ? scale_ptr[0] : 1.0f;
+    for (int r = blockIdx.x * WARPS + warp; r < rows; r += gridDim.x * WARPS) {
+        const float s = row_dot<DT>(w, r, cols, x, lane);
+        if (lane == 0) y[r] = __fadd_rn(y[r], scale_ptr ? __fmul_rn(s, sc) : s);
+    }
+}
+
+/* On-device top-k + exact softmax or sigmoid routing matching model.c's route()
+ * and exact.c's vitna_route_softmax_exact / vitna_route_sigmoid_exact bit for bit. */
+__global__ void moe_route_select_kernel(const float* __restrict__ logits, const float* __restrict__ router_bias,
+                                        int32_t* __restrict__ out_ids, float* __restrict__ out_w, int E, int K,
+                                        int renormalize, int sigmoid_routing, float scaling_factor) {
+    __shared__ float s_prob[THREADS];
+    __shared__ float s_sel[THREADS];
     __shared__ float s_red[WARPS];
     const int tid = (int)threadIdx.x;
     if (E <= THREADS) {
         const float lv = tid < E ? logits[tid] : NEG_INF;
-        if (tid < E) s_logits[tid] = lv;
-        const float mx = block_max(lv, s_red);
-        if (tid < E) s_exp[tid] = vitna_exp_dev(__fsub_rn(lv, mx));
+        if (sigmoid_routing) {
+            if (tid < E) {
+                const float p = __fdiv_rn(1.0f, __fadd_rn(1.0f, vitna_exp_dev(-lv)));
+                s_prob[tid] = p;
+                s_sel[tid] = router_bias ? __fadd_rn(p, router_bias[tid]) : p;
+            }
+        } else {
+            const float mx = block_max(lv, s_red);
+            if (tid < E) {
+                s_prob[tid] = vitna_exp_dev(__fsub_rn(lv, mx));
+                s_sel[tid] = lv;
+            }
+        }
         __syncthreads();
         if (tid != 0) return;
 
@@ -2239,7 +2301,7 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
             float best_v = NEG_INF;
             for (int e = 0; e < E; e++) {
                 if (taken[e >> 5] & (1u << (e & 31))) continue;
-                const float v = s_logits[e];
+                const float v = s_sel[e];
                 if (best < 0 || v > best_v) {
                     best = e;
                     best_v = v;
@@ -2254,10 +2316,14 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
             for (; j > 0 && order[j - 1] > v; j--) order[j] = order[j - 1];
             order[j] = v;
         }
-        float sum = 0.0f;
-        for (int e = 0; e < E; e++) sum = __fadd_rn(sum, s_exp[e]);
         float w[EXPERTS_MAX];
-        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(s_exp[order[k]], sum);
+        if (sigmoid_routing) {
+            for (int k = 0; k < K; k++) w[k] = s_prob[order[k]];
+        } else {
+            float sum = 0.0f;
+            for (int e = 0; e < E; e++) sum = __fadd_rn(sum, s_prob[e]);
+            for (int k = 0; k < K; k++) w[k] = __fdiv_rn(s_prob[order[k]], sum);
+        }
         if (renormalize) {
             float share[EXPERTS_MAX];
             for (int k = 0; k < K; k++) share[k] = w[k];
@@ -2269,7 +2335,12 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
             }
             float total = 0.0f;
             for (int k = 0; k < K; k++) total = __fadd_rn(total, share[k]);
-            for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+            if (total > 0.0f) {
+                for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+            }
+        }
+        if (scaling_factor != 1.0f) {
+            for (int k = 0; k < K; k++) w[k] = __fmul_rn(w[k], scaling_factor);
         }
         for (int k = 0; k < K; k++) {
             out_ids[k] = order[k];
@@ -2282,10 +2353,20 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
     int32_t order[EXPERTS_MAX];
     for (int i = 0; i < K; i++) {
         int32_t best = -1;
+        float best_v = NEG_INF;
         for (int e = 0; e < E; e++) {
             bool is_taken = false;
             for (int j = 0; j < i && !is_taken; j++) is_taken = (order[j] == e);
-            if (!is_taken && (best < 0 || logits[e] > logits[best])) best = e;
+            if (is_taken) continue;
+            float v = logits[e];
+            if (sigmoid_routing) {
+                const float p = __fdiv_rn(1.0f, __fadd_rn(1.0f, vitna_exp_dev(-v)));
+                v = router_bias ? __fadd_rn(p, router_bias[e]) : p;
+            }
+            if (best < 0 || v > best_v) {
+                best = e;
+                best_v = v;
+            }
         }
         order[i] = best;
     }
@@ -2295,12 +2376,16 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
         for (; j > 0 && order[j - 1] > v; j--) order[j] = order[j - 1];
         order[j] = v;
     }
-    float mx = logits[0];
-    for (int e = 1; e < E; e++) if (logits[e] > mx) mx = logits[e];
-    float sum = 0.0f;
-    for (int e = 0; e < E; e++) sum = __fadd_rn(sum, vitna_exp_dev(__fsub_rn(logits[e], mx)));
     float w[EXPERTS_MAX];
-    for (int k = 0; k < K; k++) w[k] = __fdiv_rn(vitna_exp_dev(__fsub_rn(logits[order[k]], mx)), sum);
+    if (sigmoid_routing) {
+        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(1.0f, __fadd_rn(1.0f, vitna_exp_dev(-logits[order[k]])));
+    } else {
+        float mx = logits[0];
+        for (int e = 1; e < E; e++) if (logits[e] > mx) mx = logits[e];
+        float sum = 0.0f;
+        for (int e = 0; e < E; e++) sum = __fadd_rn(sum, vitna_exp_dev(__fsub_rn(logits[e], mx)));
+        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(vitna_exp_dev(__fsub_rn(logits[order[k]], mx)), sum);
+    }
     if (renormalize) {
         float share[EXPERTS_MAX];
         for (int k = 0; k < K; k++) share[k] = w[k];
@@ -2312,7 +2397,12 @@ __global__ void moe_route_select_kernel(const float* __restrict__ logits, int32_
         }
         float total = 0.0f;
         for (int k = 0; k < K; k++) total = __fadd_rn(total, share[k]);
-        for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+        if (total > 0.0f) {
+            for (int k = 0; k < K; k++) w[k] = __fdiv_rn(w[k], total);
+        }
+    }
+    if (scaling_factor != 1.0f) {
+        for (int k = 0; k < K; k++) w[k] = __fmul_rn(w[k], scaling_factor);
     }
     for (int k = 0; k < K; k++) {
         out_ids[k] = order[k];
@@ -3139,6 +3229,44 @@ __global__ void experts_down_rows_kernel(const float* __restrict__ act, const vo
         float s[1];
         rows_dot_multi<DT, true, 1>(row, intermediate, act, intermediate, T, lane, s);
         if (writes) out[r] = __fadd_rn(out[r], __fmul_rn(s[0], wt));
+    }
+}
+
+/* Multi-row shared_expert_gate sigmoid scalar per row, over split r_xn. */
+template <vitna_dtype_t DT>
+__global__ void shared_gate_rows_kernel(const float* __restrict__ r_xn, const void* __restrict__ wg,
+                                        float* __restrict__ out_scales, int hidden, int n_rows) {
+    const int r0 = blockIdx.y * MULTI_MAX;
+    const int T = min(MULTI_MAX, n_rows - r0);
+    r_xn += (size_t)r0 * hidden;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp != 0 || blockIdx.x != 0) return;
+    const int t = lane / MULTI_LANES;
+    const bool writes = lane % MULTI_LANES == 0 && t < T;
+    const void* row[1] = { row_at<DT>(wg, 0, hidden) };
+    float s[1];
+    rows_dot_multi<DT, true, 1>(row, hidden, r_xn, hidden, T, lane, s);
+    if (writes) out_scales[r0 + t] = __fdiv_rn(1.0f, __fadd_rn(1.0f, vitna_exp_dev(-s[0])));
+}
+
+/* Multi-row dense/shared down projection adding directly into r_x, with optional per-row scale. */
+template <vitna_dtype_t DT>
+__global__ void dense_down_add_rows_kernel(const float* __restrict__ act, const void* __restrict__ wd,
+                                           float* __restrict__ r_x, const float* __restrict__ scales,
+                                           int hidden, int intermediate, int n_rows) {
+    const int r0 = blockIdx.y * MULTI_MAX;
+    const int T = min(MULTI_MAX, n_rows - r0);
+    act += (size_t)r0 * intermediate;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int t = lane / MULTI_LANES;
+    const bool writes = lane % MULTI_LANES == 0 && t < T;
+    float* out = writes ? r_x + (size_t)(r0 + t) * hidden : r_x;
+    const float sc = (writes && scales) ? scales[r0 + t] : 1.0f;
+    for (int r = blockIdx.x * WARPS + warp; r < hidden; r += gridDim.x * WARPS) {
+        const void* row[1] = { row_at<DT>(wd, r, intermediate) };
+        float s[1];
+        rows_dot_multi<DT, true, 1>(row, intermediate, act, intermediate, T, lane, s);
+        if (writes) out[r] = __fadd_rn(out[r], scales ? __fmul_rn(s[0], sc) : s[0]);
     }
 }
 
@@ -4337,8 +4465,57 @@ static void enqueue_moe_static_head(const struct vitna_cuda_model* g) {
     }
 }
 
+/* Single-token dense MLP inside a mixed MoE model (bit-exact with multi-row). */
+static void enqueue_dense_mlp_step(const struct vitna_cuda_model* g, const dlayer_t* L) {
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden, I_d = L->gate.rows;
+    LAUNCH(L->gate.dtype, mlp_in_exact_kernel, grid_for(g, I_d), (size_t)H * sizeof(float), s, g->x, L->mlp_norm, g->eps,
+           L->gate.w, L->up.w, g->act, H, I_d);
+    LAUNCH(L->down.dtype, matvec_add_scaled_kernel, grid_for(g, H), 0, s, L->down.w, g->act, g->x, (const float*)NULL, H, I_d);
+}
+
+/* Pre-routed shared expert gate/up (and optional scalar gate) while g->x is still pre-MLP. */
+static void enqueue_shared_expert_step_pre(const struct vitna_cuda_model* g, const dlayer_t* L) {
+    if (!L->has_shared_expert) return;
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden, I_sh = L->sh_gate.rows;
+    LAUNCH(L->sh_gate.dtype, mlp_in_exact_kernel, grid_for(g, I_sh), (size_t)H * sizeof(float), s, g->x, L->mlp_norm, g->eps,
+           L->sh_gate.w, L->sh_up.w, g->act, H, I_sh);
+    if (L->has_shared_gate) {
+        LAUNCH(L->sh_gate_inp.dtype, shared_gate_scalar_kernel, 1, (size_t)H * sizeof(float), s, g->x, L->mlp_norm, g->eps,
+               L->sh_gate_inp.w, g->sh_gate_buf, H);
+    }
+}
+
+/* Post-routed shared expert down projection added into g->x after routed experts finish. */
+static void enqueue_shared_expert_step_post(const struct vitna_cuda_model* g, const dlayer_t* L) {
+    if (!L->has_shared_expert) return;
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden, I_sh = L->sh_gate.rows;
+    LAUNCH(L->sh_down.dtype, matvec_add_scaled_kernel, grid_for(g, H), 0, s, L->sh_down.w, g->act, g->x,
+           L->has_shared_gate ? g->sh_gate_buf : (const float*)NULL, H, I_sh);
+}
+
+/* Multi-row dense MLP or shared expert from split r_xn, adding directly into r_x. */
+static void enqueue_dense_mlp_rows(const struct vitna_cuda_model* g, const dlayer_t* L, int nn, bool is_shared) {
+    const cudaStream_t s = g->stream;
+    const int H = g->hidden;
+    const dmat_t* gm = is_shared ? &L->sh_gate : &L->gate;
+    const dmat_t* um = is_shared ? &L->sh_up : &L->up;
+    const dmat_t* dm = is_shared ? &L->sh_down : &L->down;
+    const int I_m = gm->rows;
+    const unsigned int row_groups = blocks_for((size_t)nn, MULTI_MAX);
+    LAUNCH(gm->dtype, experts_in_rows_kernel, dim3(grid_for(g, I_m / 2), row_groups), 0, s, g->r_xn, gm->w, um->w, g->r_act, H, I_m, nn);
+    const float* scales = NULL;
+    if (is_shared && L->has_shared_gate) {
+        LAUNCH(L->sh_gate_inp.dtype, shared_gate_rows_kernel, dim3(1, row_groups), 0, s, g->r_xn, L->sh_gate_inp.w, g->sh_gate_buf, H, nn);
+        scales = g->sh_gate_buf;
+    }
+    LAUNCH(dm->dtype, dense_down_add_rows_kernel, dim3(grid_for(g, H), row_groups), 0, s, g->r_act, dm->w, g->r_x, scales, H, I_m, nn);
+}
+
 /* One layer of a static-resident MoE step: attention, router, on-device expert
- * selection, and static-resident expert MLP with zero host synchronization. */
+ * selection, and static-resident expert MLP (plus optional shared expert, or dense MLP) with zero host synchronization. */
 static void enqueue_moe_static_layer(const struct vitna_cuda_model* g, int l, int attn_n) {
     const cudaStream_t s = g->stream;
     const int H = g->hidden, I = g->intermediate, E = g->n_experts, K = g->n_used;
@@ -4380,9 +4557,17 @@ static void enqueue_moe_static_layer(const struct vitna_cuda_model* g, int l, in
         LAUNCH(L->o.dtype, matvec_add_kernel, grid_for(g, H), 0, s, L->o.w, g->att, g->x, H, q_dim);
     }
 
+    if (!L->is_moe) {
+        enqueue_dense_mlp_step(g, L);
+        return;
+    }
+
     LAUNCH(L->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), 1), (size_t)H * sizeof(float), s, g->x, L->mlp_norm,
            L->router.w, L->mlp_norm, L->router.w, g->eps, g->router_out, H, E);
-    moe_route_select_kernel<<<1, THREADS, 0, s>>>(g->router_out, g->d_sel_ids, g->d_sel_w, E, K, g->renormalize ? 1 : 0);
+    moe_route_select_kernel<<<1, THREADS, 0, s>>>(g->router_out, L->router_bias, g->d_sel_ids, g->d_sel_w, E, K,
+                                                  g->renormalize ? 1 : 0, g->sigmoid_routing ? 1 : 0, g->routed_scaling_factor);
+
+    enqueue_shared_expert_step_pre(g, L);
 
     const expert_cache_t* ec = &g->ec;
     const unsigned char* base = ec->layer_base[l];
@@ -4413,6 +4598,8 @@ static void enqueue_moe_static_layer(const struct vitna_cuda_model* g, int l, in
         LAUNCH(L->e_down, experts_down_static_kernel, grid_for(g, H), (size_t)I * sizeof(float), s, g->moe_act, base, stride, off[2],
                g->d_sel_ids, g->d_sel_w, K, g->x, H, I);
     }
+
+    enqueue_shared_expert_step_post(g, L);
 }
 
 /* Full static-resident MoE body (embedding + every local layer), capturable into g->body. */
@@ -4872,6 +5059,7 @@ static bool check_shapes(const vitna_llama_t* m, char* err, size_t err_len) {
     } while (0)
     KNOWN(m->embed, "the embedding");
     KNOWN(m->lm_head, "the output layer");
+    const vitna_llama_layer_t* first_moe = NULL;
     for (size_t l = 0; l < c->n_layers; l++) {
         const vitna_llama_layer_t* L = &m->layers[l];
         KNOWN(L->q, "a query projection");
@@ -4885,7 +5073,7 @@ static bool check_shapes(const vitna_llama_t* m, char* err, size_t err_len) {
             return fail(err, err_len, "the GPU path does not pair layer %zu's query and key projections in %s with its value projection in %s", l,
                         vitna_dtype_name(L->q.dtype), vitna_dtype_name(L->v.dtype));
         }
-        if (!c->n_experts) {
+        if (!L->is_moe) {
             KNOWN(L->gate, "an MLP's gate");
             KNOWN(L->down, "an MLP's down projection");
             if (L->up.dtype != L->gate.dtype) {
@@ -4893,11 +5081,12 @@ static bool check_shapes(const vitna_llama_t* m, char* err, size_t err_len) {
             }
             continue;
         }
+        if (!first_moe) first_moe = L;
         KNOWN(L->router, "a router");
-        if (L->router.dtype != m->layers[0].router.dtype) {
-            return fail(err, err_len, "the GPU path needs every layer's router in one dtype");
+        if (L->router.dtype != first_moe->router.dtype) {
+            return fail(err, err_len, "the GPU path needs every MoE layer's router in one dtype");
         }
-        const vitna_expert_t* x0 = &m->layers[0].experts[0];
+        const vitna_expert_t* x0 = &first_moe->experts[0];
         const vitna_expert_t* l0 = &L->experts[0];
         KNOWN(l0->gate, "an expert's gate");
         KNOWN(l0->down, "an expert's down projection");
@@ -4910,6 +5099,14 @@ static bool check_shapes(const vitna_llama_t* m, char* err, size_t err_len) {
                 x->up.cols != x0->up.cols || x->down.rows != x0->down.rows || x->down.cols != x0->down.cols) {
                 return fail(err, err_len, "the GPU path needs every expert to have the same shape");
             }
+        }
+        if (L->has_shared_expert) {
+            KNOWN(L->shared_expert.gate, "a shared expert's gate");
+            KNOWN(L->shared_expert.down, "a shared expert's down projection");
+            if (L->shared_expert.up.dtype != L->shared_expert.gate.dtype) {
+                return fail(err, err_len, "the GPU path needs layer %zu's shared expert gate and up projections in one dtype", l);
+            }
+            if (L->has_shared_gate) KNOWN(L->shared_gate, "a shared expert gate");
         }
     }
 #undef KNOWN
@@ -4937,6 +5134,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
     ec->slot_bytes = 0;
     size_t total_static_bytes = 0;
     for (size_t ll = 0; ll < n_local; ll++) {
+        if (!m->layers[l0 + ll].is_moe) continue;
         const vitna_expert_t* x0 = &m->layers[l0 + ll].experts[0];
         size_t* bytes = ec->part_bytes + 3 * ll;
         size_t* off = ec->part_off + 3 * ll;
@@ -4952,6 +5150,12 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         if (end > ec->slot_bytes) ec->slot_bytes = end;
     }
     ec->n_places = n_local * c->n_experts;
+    if (total_static_bytes == 0) {
+        /* This pipeline shard owns only dense layers of a mixed MoE model. */
+        ec->static_resident = true;
+        ec->pinned = true;
+        return true;
+    }
     const size_t need = 2 * c->n_experts_used; /* a layer's experts, and its guess at the next layer's */
 
     if (m->gpu_experts_static && m->stream) {
@@ -4980,6 +5184,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         if (e == cudaSuccess) {
             size_t run_off = 0;
             for (size_t ll = 0; ll < n_local; ll++) {
+                if (!m->layers[l0 + ll].is_moe) continue;
                 ec->layer_base[ll] = ec->mem + run_off;
                 run_off += c->n_experts * ec->layer_stride[ll];
             }
@@ -4992,6 +5197,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
                 stage = NULL;
             }
             for (size_t ll = 0; e == cudaSuccess && ll < n_local; ll++) {
+                if (!m->layers[l0 + ll].is_moe) continue;
                 const size_t stride = ec->layer_stride[ll];
                 const size_t* bytes = ec->part_bytes + 3 * ll;
                 const size_t* off = ec->part_off + 3 * ll;
@@ -5090,6 +5296,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
         ec->parts = (const void**)malloc(ec->n_places * 3 * sizeof(void*));
         if (!ec->parts) return fail(err, err_len, "out of memory");
         for (size_t ll = 0; ll < n_local; ll++) {
+            if (!m->layers[l0 + ll].is_moe) continue;
             for (size_t x = 0; x < c->n_experts; x++) {
                 const vitna_expert_t* ex = &m->layers[l0 + ll].experts[x];
                 const void** p = ec->parts + (ll * c->n_experts + x) * 3;
@@ -5134,6 +5341,7 @@ static bool create_experts(struct vitna_cuda_model* g, const vitna_llama_t* m, s
 static size_t expert_slot_bytes_range(const vitna_llama_t* m, size_t l_begin, size_t l_end) {
     size_t slot = 0;
     for (size_t l = l_begin; l < l_end; l++) {
+        if (!m->layers[l].is_moe) continue;
         const vitna_expert_t* x0 = &m->layers[l].experts[0];
         const size_t bytes = padded(matrix_bytes(&x0->gate)) + padded(matrix_bytes(&x0->up)) + padded(matrix_bytes(&x0->down));
         if (bytes > slot) slot = bytes;
@@ -5170,6 +5378,12 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     g->n_layers = (int)n_local;
     g->hidden = (int)c->hidden;
     g->intermediate = (int)c->intermediate;
+    g->dense_intermediate = (int)(c->dense_intermediate ? c->dense_intermediate : c->intermediate);
+    g->shared_intermediate = (int)c->shared_intermediate;
+    size_t max_inter = c->intermediate;
+    if (c->dense_intermediate > max_inter) max_inter = c->dense_intermediate;
+    if (c->shared_intermediate > max_inter) max_inter = c->shared_intermediate;
+    g->max_intermediate = (int)max_inter;
     g->n_heads = (int)c->n_heads;
     g->n_kv_heads = (int)c->n_kv_heads;
     g->head_dim = (int)c->head_dim;
@@ -5182,6 +5396,8 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     g->qk_norm = c->qk_norm;
     g->qk_head_norm = c->qk_norm_per_head;
     g->renormalize = c->renormalize;
+    g->sigmoid_routing = c->sigmoid_routing;
+    g->routed_scaling_factor = c->routed_scaling_factor ? c->routed_scaling_factor : 1.0f;
     g->n_experts = (int)c->n_experts;
     g->n_used = (int)c->n_experts_used;
     g->prompt = !g->moe && prompt_batches(g);
@@ -5250,9 +5466,14 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     size_t total = 0;
     for (size_t ll = 0; ll < n_local; ll++) {
         const vitna_llama_layer_t* L = &m->layers[layer_begin + ll];
-        const vitna_matrix_t* mats[8] = { &L->q, &L->k, &L->v, &L->o, &L->gate, &L->up, &L->down, &L->router };
-        for (int i = 0; i < 8; i++) total += padded(matrix_bytes(mats[i]));
+        const vitna_matrix_t* mats[12] = {
+            &L->q, &L->k, &L->v, &L->o,
+            &L->gate, &L->up, &L->down, &L->router,
+            &L->shared_expert.gate, &L->shared_expert.up, &L->shared_expert.down, &L->shared_gate
+        };
+        for (int i = 0; i < 12; i++) total += padded(matrix_bytes(mats[i]));
         total += 2 * padded(c->hidden * sizeof(float));
+        if (L->router_bias) total += padded(c->n_experts * sizeof(float));
         if (c->qk_norm) {
             total += c->qk_norm_per_head ? 2 * padded(c->head_dim * sizeof(float)) : padded(q_dim * sizeof(float)) + padded(kv_dim * sizeof(float));
         }
@@ -5260,10 +5481,11 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     if (g->moe) {
         total += padded(kv_dim * sizeof(float)) + padded(2 * c->n_experts * sizeof(float)) +
                  padded(c->n_experts_used * c->intermediate * sizeof(float)) +
+                 padded(MOE_ROWS * sizeof(float)) +
                  padded(EXPERTS_MAX * sizeof(int32_t)) + padded(EXPERTS_MAX * sizeof(float));
         total += padded(MOE_ROWS * sizeof(row_t)) + 5 * padded((size_t)MOE_ROWS * c->hidden * sizeof(float)) +
                  2 * padded((size_t)MOE_ROWS * q_dim * sizeof(float)) + padded((size_t)MOE_ROWS * kv_dim * sizeof(float)) +
-                 padded((size_t)MOE_ROWS * c->intermediate * sizeof(float)) + padded((size_t)2 * MOE_ROWS * c->n_experts * sizeof(float)) +
+                 padded((size_t)MOE_ROWS * max_inter * sizeof(float)) + padded((size_t)2 * MOE_ROWS * c->n_experts * sizeof(float)) +
                  padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t)) +
                  padded((size_t)MOE_ROWS * c->n_experts_used * sizeof(float));
         if (holds_head) total += padded((size_t)LOGIT_ROWS * c->vocab * sizeof(float));
@@ -5281,7 +5503,7 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     if (holds_head) total += padded(c->hidden * sizeof(float));
     total += 2 * padded(m->ctx * half * sizeof(float));
     const size_t slices = MULTI_MAX * c->n_heads * ATTENTION_SPLITS;
-    total += padded(c->hidden * sizeof(float)) + 2 * padded(q_dim * sizeof(float)) + padded(c->intermediate * sizeof(float)) +
+    total += padded(c->hidden * sizeof(float)) + 2 * padded(q_dim * sizeof(float)) + padded(max_inter * sizeof(float)) +
              2 * padded(slices * sizeof(float)) + padded(slices * c->head_dim * sizeof(float)) +
              padded(MULTI_MAX * c->n_kv_heads * sizeof(unsigned int)) + padded(MULTI_MAX * sizeof(row_t));
     if (holds_head) total += padded(c->vocab * sizeof(float));
@@ -5361,14 +5583,24 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
     for (size_t ll = 0; ok && ll < n_local; ll++) {
         const vitna_llama_layer_t* L = &m->layers[layer_begin + ll];
         dlayer_t* D = &g->layers[ll];
+        D->is_moe = L->is_moe;
+        D->has_shared_expert = L->has_shared_expert;
+        D->has_shared_gate = L->has_shared_gate;
         UPLOAD_MATRIX(D->q, L->q);
         UPLOAD_MATRIX(D->k, L->k);
         UPLOAD_MATRIX(D->v, L->v);
         UPLOAD_MATRIX(D->o, L->o);
-        if (g->moe) {
+        if (L->is_moe) {
             UPLOAD_MATRIX(D->router, L->router);
+            if (L->router_bias) UPLOAD_FLOATS(D->router_bias, L->router_bias, c->n_experts);
             D->e_gu = L->experts[0].gate.dtype;
             D->e_down = L->experts[0].down.dtype;
+            if (L->has_shared_expert) {
+                UPLOAD_MATRIX(D->sh_gate, L->shared_expert.gate);
+                UPLOAD_MATRIX(D->sh_up, L->shared_expert.up);
+                UPLOAD_MATRIX(D->sh_down, L->shared_expert.down);
+                if (L->has_shared_gate) UPLOAD_MATRIX(D->sh_gate_inp, L->shared_gate);
+            }
         } else {
             UPLOAD_MATRIX(D->gate, L->gate);
             UPLOAD_MATRIX(D->up, L->up);
@@ -5411,7 +5643,7 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
         g->x = (float*)carve(&cv, c->hidden * sizeof(float));
         g->q = (float*)carve(&cv, q_dim * sizeof(float));
         g->att = (float*)carve(&cv, q_dim * sizeof(float));
-        g->act = (float*)carve(&cv, c->intermediate * sizeof(float));
+        g->act = (float*)carve(&cv, max_inter * sizeof(float));
         if (holds_head) g->logits = (float*)carve(&cv, c->vocab * sizeof(float));
         g->part_m = (float*)carve(&cv, slices * sizeof(float));
         g->part_l = (float*)carve(&cv, slices * sizeof(float));
@@ -5432,6 +5664,7 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
             g->k_raw = (float*)carve(&cv, kv_dim * sizeof(float));
             g->router_out = (float*)carve(&cv, 2 * c->n_experts * sizeof(float));
             g->moe_act = (float*)carve(&cv, c->n_experts_used * c->intermediate * sizeof(float));
+            g->sh_gate_buf = (float*)carve(&cv, MOE_ROWS * sizeof(float));
             g->d_sel_ids = (int32_t*)carve(&cv, EXPERTS_MAX * sizeof(int32_t));
             g->d_sel_w = (float*)carve(&cv, EXPERTS_MAX * sizeof(float));
             g->r_rows = (row_t*)carve(&cv, MOE_ROWS * sizeof(row_t));
@@ -5443,7 +5676,7 @@ static struct vitna_cuda_model* create_shard(const vitna_llama_t* m, const float
             g->r_q = (float*)carve(&cv, (size_t)MOE_ROWS * q_dim * sizeof(float));
             g->r_att = (float*)carve(&cv, (size_t)MOE_ROWS * q_dim * sizeof(float));
             g->r_kraw = (float*)carve(&cv, (size_t)MOE_ROWS * kv_dim * sizeof(float));
-            g->r_act = (float*)carve(&cv, (size_t)MOE_ROWS * c->intermediate * sizeof(float));
+            g->r_act = (float*)carve(&cv, (size_t)MOE_ROWS * max_inter * sizeof(float));
             g->r_router = (float*)carve(&cv, (size_t)2 * MOE_ROWS * c->n_experts * sizeof(float));
             if (holds_head) g->r_logits = (float*)carve(&cv, (size_t)LOGIT_ROWS * c->vocab * sizeof(float));
             g->r_idx = (int32_t*)carve(&cv, (size_t)MOE_ROWS * c->n_experts_used * sizeof(int32_t));
@@ -6005,9 +6238,26 @@ bool vitna_cuda_moe_route(struct vitna_cuda_model* g, size_t seq, int32_t token,
     enqueue_attention(sh, l, (int)pos + 1);
     e = stage_kv(sh, l, &row, 1, false);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied back from the device", e);
-    const bool local_next = next != NULL && (l + 1 < sh->n_layers);
     const dlayer_t* L = &sh->layers[l];
+    const bool local_next = next != NULL && (l + 1 < sh->n_layers) && sh->layers[l + 1].is_moe;
     const dlayer_t* N = local_next ? &sh->layers[l + 1] : L;
+    if (!L->is_moe) {
+        enqueue_dense_mlp_step(sh, L);
+        if (local_next) {
+            LAUNCH(N->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), 1), (size_t)H * sizeof(float), s, sh->x, N->mlp_norm,
+                   N->router.w, N->mlp_norm, N->router.w, sh->eps, sh->router_out, H, E);
+            e = cudaGetLastError();
+            if (e == cudaSuccess) e = cudaMemcpyAsync(sh->host_router, sh->router_out, (size_t)E * sizeof(float), cudaMemcpyDeviceToHost, s);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
+            memcpy(next, sh->host_router, (size_t)E * sizeof(float));
+        } else {
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
+            if (next) memset(next, 0, (size_t)E * sizeof(float));
+        }
+        return true;
+    }
     LAUNCH(L->router.dtype, router_kernel, dim3(blocks_for((size_t)E, WARPS), local_next ? 2 : 1), (size_t)H * sizeof(float), s, sh->x, L->mlp_norm,
            L->router.w, N->mlp_norm, N->router.w, sh->eps, sh->router_out, H, E);
     if (sh->cpu) norm_out_kernel<<<1, THREADS, (size_t)H * sizeof(float), s>>>(sh->x, L->mlp_norm, sh->eps, sh->moe_xs, H);
@@ -6017,7 +6267,7 @@ bool vitna_cuda_moe_route(struct vitna_cuda_model* g, size_t seq, int32_t token,
     if (e == cudaSuccess && sh->cpu) e = cudaMemcpyAsync(sh->host_xs, sh->moe_xs, (size_t)H * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-    memcpy(logits, sh->host_router, (size_t)E * sizeof(float));
+    if (logits) memcpy(logits, sh->host_router, (size_t)E * sizeof(float));
     if (local_next) memcpy(next, sh->host_router + E, (size_t)E * sizeof(float));
     else if (next) memset(next, 0, (size_t)E * sizeof(float));
     return true;
@@ -6360,11 +6610,12 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* root, size_t global_layer, 
     if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", global_layer);
     struct vitna_cuda_model* g = root->shards[si] ? root->shards[si] : root;
     const size_t layer = global_layer - (size_t)g->layer_begin;
-    if (guess && layer + 1 >= (size_t)g->n_layers) guess = NULL; /* next layer lives on the next GPU shard */
+    if (guess && (layer + 1 >= (size_t)g->n_layers || !g->layers[layer + 1].is_moe)) guess = NULL;
     expert_cache_t* c = &g->ec;
     const size_t E = (size_t)g->n_experts;
     cudaError_t e = cudaSetDevice(g->device);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "cannot use the CUDA device", e);
+    const dlayer_t* L_cur = &g->layers[layer];
     if (c->static_resident) {
         experts_t ex;
         memset(&ex, 0, sizeof(ex));
@@ -6381,17 +6632,25 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* root, size_t global_layer, 
         }
         c->acquired += (uint64_t)k;
         c->hits += (uint64_t)k;
-        const dlayer_t* L = &g->layers[layer];
-        LAUNCH(L->e_gu, experts_in_kernel, grid_for(g, (int)k * g->intermediate), (size_t)g->hidden * sizeof(float), g->stream, g->x,
-               L->mlp_norm, g->eps, ex, g->moe_act, g->hidden, g->intermediate);
-        LAUNCH(L->e_down, experts_down_kernel, grid_for(g, g->hidden), k * (size_t)g->intermediate * sizeof(float), g->stream, g->moe_act, ex,
+        enqueue_shared_expert_step_pre(g, L_cur);
+        LAUNCH(L_cur->e_gu, experts_in_kernel, grid_for(g, (int)k * g->intermediate), (size_t)g->hidden * sizeof(float), g->stream, g->x,
+               L_cur->mlp_norm, g->eps, ex, g->moe_act, g->hidden, g->intermediate);
+        LAUNCH(L_cur->e_down, experts_down_kernel, grid_for(g, g->hidden), k * (size_t)g->intermediate * sizeof(float), g->stream, g->moe_act, ex,
                g->x, g->hidden, g->intermediate);
+        enqueue_shared_expert_step_post(g, L_cur);
         e = cudaGetLastError();
         if (e != cudaSuccess) return fail_cuda(err, err_len, "the experts could not be run on the device", e);
         return true;
     }
     if (c->stream) settle(c);
-    if (g->cpu) return moe_experts_split(g, layer, ids, weights, k, guess, err, err_len);
+    if (g->cpu) {
+        enqueue_shared_expert_step_pre(g, L_cur);
+        if (!moe_experts_split(g, layer, ids, weights, k, guess, err, err_len)) return false;
+        enqueue_shared_expert_step_post(g, L_cur);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return fail_cuda(err, err_len, "shared expert failed on the device", e);
+        return true;
+    }
 
     /* The experts the device holds already, and those it lacks. Each is held
      * until this returns, so neither a copy for another nor the guess can
@@ -6499,10 +6758,12 @@ bool vitna_cuda_moe_experts(struct vitna_cuda_model* root, size_t global_layer, 
     }
     if (ok) {
         const dlayer_t* L = &g->layers[layer];
+        enqueue_shared_expert_step_pre(g, L);
         LAUNCH(L->e_gu, experts_in_kernel, grid_for(g, (int)k * g->intermediate), (size_t)g->hidden * sizeof(float), g->stream, g->x,
                L->mlp_norm, g->eps, ex, g->moe_act, g->hidden, g->intermediate);
         LAUNCH(L->e_down, experts_down_kernel, grid_for(g, g->hidden), k * (size_t)g->intermediate * sizeof(float), g->stream, g->moe_act, ex,
                g->x, g->hidden, g->intermediate);
+        enqueue_shared_expert_step_post(g, L);
         e = cudaGetLastError();
         ok = e == cudaSuccess;
     }
@@ -6866,11 +7127,30 @@ bool vitna_cuda_moe_rows_route(struct vitna_cuda_model* g, const vitna_cuda_row_
     enqueue_rows_attention(sh, l, nn);
     e = stage_kv(sh, l, sh->h_rows, nn, false);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the key-value cache could not be copied back from the device", e);
-    const bool local_next = next != NULL && (l + 1 < sh->n_layers);
     const dlayer_t* L = &sh->layers[l];
+    const bool local_next = next != NULL && (l + 1 < sh->n_layers) && sh->layers[l + 1].is_moe;
     const dlayer_t* N = local_next ? &sh->layers[l + 1] : L;
     const size_t norm_shared = (size_t)G * H * sizeof(float);
     norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(sh->r_x, L->mlp_norm, sh->eps, sh->r_xn, H, G, nn);
+    if (!L->is_moe) {
+        enqueue_dense_mlp_rows(sh, L, nn, false);
+        const size_t bytes = n * (size_t)E * sizeof(float);
+        if (local_next) {
+            norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(sh->r_x, N->mlp_norm, sh->eps, sh->r_xn, H, G, nn);
+            LAUNCH(N->router.dtype, router_rows_kernel, dim3(blocks_for((size_t)E, WARPS), blocks_for(n, MULTI_MAX), 1), 0, s, sh->r_xn,
+                   sh->r_xn, N->router.w, N->router.w, sh->r_router, H, E, nn, MOE_ROWS);
+            e = cudaGetLastError();
+            if (e == cudaSuccess) e = cudaMemcpyAsync(sh->h_rrouter, sh->r_router, bytes, cudaMemcpyDeviceToHost, s);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
+            memcpy(next, sh->h_rrouter, bytes);
+        } else {
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
+            if (next) memset(next, 0, bytes);
+        }
+        return true;
+    }
     if (local_next) norm_rows_kernel<<<blocks_for(n, (size_t)G), THREADS, norm_shared, s>>>(sh->r_x, N->mlp_norm, sh->eps, sh->r_xn2, H, G, nn);
     LAUNCH(L->router.dtype, router_rows_kernel, dim3(blocks_for((size_t)E, WARPS), blocks_for(n, MULTI_MAX), local_next ? 2 : 1), 0, s, sh->r_xn,
            sh->r_xn2, L->router.w, N->router.w, sh->r_router, H, E, nn, MOE_ROWS);
@@ -6881,7 +7161,7 @@ bool vitna_cuda_moe_rows_route(struct vitna_cuda_model* g, const vitna_cuda_row_
     if (e == cudaSuccess && local_next) e = cudaMemcpyAsync(sh->h_rrouter + half, sh->r_router + half, bytes, cudaMemcpyDeviceToHost, s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);
     if (e != cudaSuccess) return fail_cuda(err, err_len, "the forward pass failed on the device", e);
-    memcpy(logits, sh->h_rrouter, bytes);
+    if (logits) memcpy(logits, sh->h_rrouter, bytes);
     if (local_next) memcpy(next, sh->h_rrouter + half, bytes);
     else if (next) memset(next, 0, bytes);
     return true;
@@ -6897,7 +7177,7 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* root, size_t global_la
     if (si < 0) return fail(err, err_len, "layer %zu is not mapped to a GPU shard", global_layer);
     struct vitna_cuda_model* g = root->shards[si] ? root->shards[si] : root;
     const size_t layer = global_layer - (size_t)g->layer_begin;
-    if (guess && layer + 1 >= (size_t)g->n_layers) guess = NULL;
+    if (guess && (layer + 1 >= (size_t)g->n_layers || !g->layers[layer + 1].is_moe)) guess = NULL;
     expert_cache_t* c = &g->ec;
     const size_t E = (size_t)g->n_experts;
     cudaError_t e = cudaSetDevice(g->device);
@@ -6991,6 +7271,7 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* root, size_t global_la
             }
             add_rows_kernel<<<blocks_for(n * (size_t)H, THREADS), THREADS, 0, s>>>(g->r_x, g->r_proj, n * (size_t)H);
         }
+        if (L->has_shared_expert) enqueue_dense_mlp_rows(g, L, (int)n, true);
         e = cudaGetLastError();
         if (e != cudaSuccess) return fail_cuda(err, err_len, "the rows' experts could not be run on the device", e);
         return true;
@@ -7148,6 +7429,11 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* root, size_t global_la
         ok = e == cudaSuccess;
     } else if (ok) {
         add_rows_kernel<<<blocks_for(n * (size_t)H, THREADS), THREADS, 0, s>>>(g->r_x, g->r_proj, n * (size_t)H);
+        e = cudaGetLastError();
+        ok = e == cudaSuccess;
+    }
+    if (ok && g->layers[layer].has_shared_expert) {
+        enqueue_dense_mlp_rows(g, &g->layers[layer], (int)n, true);
         e = cudaGetLastError();
         ok = e == cudaSuccess;
     }

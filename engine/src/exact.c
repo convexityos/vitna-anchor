@@ -56,6 +56,12 @@ float vitna_exp_exact(float x) {
     return a * pow2(ni - h);
 }
 
+float vitna_sigmoid_exact(float x) {
+    const float e = vitna_exp_exact(-x);
+    const float d = 1.0f + e;
+    return 1.0f / d;
+}
+
 void vitna_silu_mul_exact(const float* g, const float* u, float* out, size_t n) {
     for (size_t i = 0; i < n; i++) {
         const float e = vitna_exp_exact(-g[i]);
@@ -91,5 +97,30 @@ void vitna_route_softmax_exact(const float* logits, size_t n, const int32_t* ord
         float total = 0.0f;
         for (size_t i = 0; i < k; i++) total = total + share[i];
         for (size_t i = 0; i < k; i++) weights[i] = weights[i] / total;
+    }
+}
+
+void vitna_route_sigmoid_exact(const float* logits, size_t n, const int32_t* order, size_t k, bool renormalize, float scaling_factor, float* weights) {
+    (void)n;
+    for (size_t i = 0; i < k; i++) {
+        weights[i] = vitna_sigmoid_exact(logits[order[i]]);
+    }
+    if (renormalize) {
+        float share[64];
+        for (size_t i = 0; i < k; i++) share[i] = weights[i];
+        for (size_t i = 1; i < k; i++) {
+            const float s = share[i];
+            size_t j = i;
+            for (; j > 0 && share[j - 1] < s; j--) share[j] = share[j - 1];
+            share[j] = s;
+        }
+        float total = 0.0f;
+        for (size_t i = 0; i < k; i++) total = total + share[i];
+        if (total > 0.0f) {
+            for (size_t i = 0; i < k; i++) weights[i] = weights[i] / total;
+        }
+    }
+    if (scaling_factor != 1.0f) {
+        for (size_t i = 0; i < k; i++) weights[i] = weights[i] * scaling_factor;
     }
 }

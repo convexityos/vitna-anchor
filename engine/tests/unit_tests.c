@@ -987,6 +987,22 @@ static void test_route_softmax_exact(void) {
     CHECK(worst_norm < 1e-6 && fabs(norm_sum - 1.0) < 1e-5,
           "vitna_route_softmax_exact renormalized matches double softmax and sums to 1 (worst %.2e, sum %.7f)",
           worst_norm, norm_sum);
+
+    /* Sigmoid routing with renormalization and scaling factor (DeepSeek-V3 style). */
+    float w_sig[8], w_sig_rep[8];
+    vitna_route_sigmoid_exact(logits, 64, order, 8, true, 2.5f, w_sig);
+    vitna_route_sigmoid_exact(logits, 64, order, 8, true, 2.5f, w_sig_rep);
+    CHECK(memcmp(w_sig, w_sig_rep, sizeof(w_sig)) == 0, "vitna_route_sigmoid_exact is repeatable bit for bit");
+    double sig_sum = 0.0, sig_ref_sum = 0.0, worst_sig = 0.0;
+    for (int k = 0; k < 8; k++) sig_ref_sum += 1.0 / (1.0 + exp(-(double)logits[order[k]]));
+    for (int k = 0; k < 8; k++) {
+        const double ref = (1.0 / (1.0 + exp(-(double)logits[order[k]]))) / sig_ref_sum * 2.5;
+        const double diff = fabs((double)w_sig[k] - ref);
+        if (diff > worst_sig) worst_sig = diff;
+        sig_sum += w_sig[k];
+    }
+    CHECK(worst_sig < 1e-5 && fabs(sig_sum - 2.5) < 1e-5,
+          "vitna_route_sigmoid_exact matches double sigmoid*2.5 (worst %.2e, sum %.7f)", worst_sig, sig_sum);
 }
 
 static void test_rope(void) {
@@ -2228,10 +2244,18 @@ static void test_gguf(void) {
         vitna_safetensors_close(&st);
     }
 
+    /* Shared expert tensor maps cleanly to its Hugging Face name. */
+    build_gguf(&b, "olmoe", 3, "blk.0.ffn_gate_shexp.weight", 8, 288);
+    write_file(path, b.p, b.n);
+    ok = vitna_gguf_open(path, &st, &info, err, sizeof(err));
+    CHECK(ok && vitna_safetensors_find(&st, "model.layers.0.mlp.shared_expert.gate_proj.weight") != NULL,
+          "ffn_gate_shexp maps to mlp.shared_expert.gate_proj.weight: %s", err);
+    if (ok) vitna_safetensors_close(&st);
+
     struct { const char* arch; uint32_t version; const char* extra; uint32_t emb_type; uint64_t norm_offset; const char* why; } bad[] = {
         { "llama", 3, NULL, 8, 288, "permuted" },
         { "olmoe", 1, NULL, 8, 288, "version" },
-        { "olmoe", 3, "blk.0.ffn_gate_shexp.weight", 8, 288, "knows where to put" },
+        { "olmoe", 3, "blk.0.unknown_custom_proj.weight", 8, 288, "knows where to put" },
         { "olmoe", 3, NULL, 2, 288, "Q4_0" },
         { "olmoe", 3, NULL, 8, 300, "alignment" },
         { "olmoe", 3, NULL, 8, 448, "outside the data section" },
