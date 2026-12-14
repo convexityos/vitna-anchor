@@ -715,6 +715,17 @@ static void test_wordpiece(void) {
         CHECK(b && n == 5 && memcmp(b, "hello", 5) == 0, "a token's text");
         CHECK(vitna_tokenizer_is_special(tok, 2) && !vitna_tokenizer_is_special(tok, 7), "special tokens");
         CHECK(vitna_tokenizer_vocab_size(tok) == 17, "the vocabulary size");
+        /* Pair encoding: [CLS] A [SEP] B [SEP] with segment type ids 0 then 1. */
+        {
+            vitna_token_list_t pids = {0}, ptids = {0};
+            const int32_t want_ids[] = { 2, 13, 3, 9, 12, 3 };
+            const int32_t want_tids[] = { 0, 0, 0, 1, 1, 1 };
+            CHECK(vitna_tokenizer_encode_pair(tok, "hello", 5, "cafe!", 5, &pids, &ptids), "wordpiece pair encoding succeeds");
+            CHECK(ids_equal(&pids, want_ids, 6), "wordpiece pair ids match [CLS] A [SEP] B [SEP]");
+            CHECK(ids_equal(&ptids, want_tids, 6), "wordpiece pair type_ids are 0 for A and 1 for B");
+            vitna_token_list_free(&pids);
+            vitna_token_list_free(&ptids);
+        }
         vitna_tokenizer_free(tok);
     }
     /* What it does not implement is refused, not approximated. */
@@ -739,6 +750,60 @@ static void test_wordpiece(void) {
         write_file(path, refused[i].json, strlen(refused[i].json));
         tok = vitna_tokenizer_load(path, err, sizeof(err));
         CHECK(tok == NULL && strstr(err, refused[i].why) != NULL, "refused (%s): got \"%s\"", refused[i].why, tok ? "loaded" : err);
+        vitna_tokenizer_free(tok);
+    }
+    remove(path);
+}
+
+/* A minimal SentencePiece Unigram tokenizer with Strip, Replace(" {2,}"),
+ * Metaspace, Viterbi DP, and single/pair TemplateProcessing. */
+static const char* TINY_UNIGRAM =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":["
+    "{\"id\":0,\"content\":\"<s>\",\"special\":true,\"normalized\":false},"
+    "{\"id\":1,\"content\":\"<pad>\",\"special\":true,\"normalized\":false},"
+    "{\"id\":2,\"content\":\"</s>\",\"special\":true,\"normalized\":false},"
+    "{\"id\":3,\"content\":\"<unk>\",\"special\":true,\"normalized\":false}],"
+    "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+    "{\"type\":\"Strip\",\"strip_left\":false,\"strip_right\":true},"
+    "{\"type\":\"Replace\",\"pattern\":{\"Regex\":\" {2,}\"},\"content\":\"\\u2581\"}]},"
+    "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"add_prefix_space\":true,\"prepend_scheme\":\"always\"},"
+    "\"post_processor\":{\"type\":\"TemplateProcessing\","
+    "\"single\":[{\"SpecialToken\":{\"id\":\"<s>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}},{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}}],"
+    "\"pair\":[{\"SpecialToken\":{\"id\":\"<s>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"A\",\"type_id\":0}},{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}},"
+    "{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}},{\"Sequence\":{\"id\":\"B\",\"type_id\":0}},{\"SpecialToken\":{\"id\":\"</s>\",\"type_id\":0}}],"
+    "\"special_tokens\":{\"<s>\":{\"id\":\"<s>\",\"ids\":[0],\"tokens\":[\"<s>\"]},\"</s>\":{\"id\":\"</s>\",\"ids\":[2],\"tokens\":[\"</s>\"]}}},"
+    "\"model\":{\"type\":\"Unigram\",\"unk_id\":3,\"vocab\":["
+    "[\"<s>\",0.0],[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],"
+    "[\"\\u2581hello\",-1.0],[\"\\u2581world\",-1.5],[\"\\u2581he\",-2.0],[\"llo\",-2.0],"
+    "[\"\\u2581\",-3.0],[\"a\",-2.5],[\"b\",-2.5],[\"ab\",-1.0]]}}";
+
+static void test_unigram(void) {
+    const char* path = "vitna-unit-test-unigram.json";
+    write_file(path, TINY_UNIGRAM, strlen(TINY_UNIGRAM));
+    char err[256];
+    vitna_tokenizer_t* tok = vitna_tokenizer_load(path, err, sizeof(err));
+    CHECK(tok != NULL && vitna_tokenizer_is_unigram(tok), "tiny Unigram tokenizer loads: %s", err);
+    if (tok) {
+        vitna_token_list_t ids = {0}, tids = {0};
+        const int32_t want1[] = { 0, 4, 5, 2 }; /* <s> ▁hello ▁world </s> */
+        CHECK(vitna_tokenizer_encode(tok, "hello   world  ", 15, &ids), "unigram single encode");
+        CHECK(ids_equal(&ids, want1, 4), "unigram chooses higher-scoring whole piece and collapses/strips spaces");
+        vitna_token_list_free(&ids);
+
+        /* Unknown characters fuse to a single <unk> (id=3). */
+        const int32_t want_unk[] = { 0, 8, 3, 2 }; /* <s> ▁ <unk> </s> */
+        CHECK(vitna_tokenizer_encode(tok, "xyz", 3, &ids), "unigram unk encode");
+        CHECK(ids_equal(&ids, want_unk, 4), "unigram fuses consecutive unknown codepoints");
+        vitna_token_list_free(&ids);
+
+        /* Pair template: <s> A </s> </s> B </s> */
+        const int32_t want_pair[] = { 0, 4, 2, 2, 5, 2 };
+        const int32_t want_tids[] = { 0, 0, 0, 0, 0, 0 };
+        CHECK(vitna_tokenizer_encode_pair(tok, "hello", 5, "world", 5, &ids, &tids), "unigram pair encode");
+        CHECK(ids_equal(&ids, want_pair, 6), "unigram pair uses XLM-R <s> A </s> </s> B </s>");
+        CHECK(ids_equal(&tids, want_tids, 6), "unigram pair type_ids are all 0");
+        vitna_token_list_free(&ids);
+        vitna_token_list_free(&tids);
         vitna_tokenizer_free(tok);
     }
     remove(path);
@@ -2714,6 +2779,7 @@ int main(void) {
     test_tokenizer();
     test_tokenizer_nfc();
     test_wordpiece();
+    test_unigram();
     test_conversions();
     test_matvec();
     test_matvec_pool();

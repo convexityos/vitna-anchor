@@ -2755,6 +2755,313 @@ done:
     return r;
 }
 
+typedef struct {
+    size_t index;
+    double score;
+} rerank_item_t;
+
+static int cmp_rerank_item(const void* a, const void* b) {
+    const rerank_item_t* x = (const rerank_item_t*)a;
+    const rerank_item_t* y = (const rerank_item_t*)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return x->index < y->index ? -1 : x->index > y->index ? 1 : 0;
+}
+
+/* POST /v1/rerank: cross-encoder reranking (e.g. bge-reranker-v2-m3) or cosine
+ * similarity reranking for bi-encoder embedding models. */
+static vitna_api_result_t rerank_route(vitna_api_t* api, const char* body, size_t body_len, vitna_sink_t* sink) {
+    vitna_api_result_t r = { 200, 0, 0, 0 };
+    api_error_t e;
+    char jerr[160];
+    vitna_json_doc_t* doc = vitna_json_parse(body ? body : "", body_len, jerr, sizeof(jerr));
+    const vitna_json_value_t* root = doc ? vitna_json_root(doc) : NULL;
+    vitna_strbuf_t ignored, out, headers;
+    vitna_sb_init(&ignored);
+    vitna_sb_init(&out);
+    vitna_sb_init(&headers);
+    vitna_encoder_t* enc = api->encoder;
+    const size_t H = enc->cfg.hidden;
+    size_t n = 0, tokens = 0, top_n = 0;
+    bool has_top_n = false, return_documents = false, raw_scores = false;
+    const vitna_json_value_t* query_val = NULL;
+    const vitna_json_value_t* docs_val = NULL;
+    const char** doc_ptrs = NULL;
+    size_t* doc_lens = NULL;
+    vitna_token_list_t* ids = NULL;
+    vitna_token_list_t* tids = NULL;
+    size_t n_tok_lists = 0;
+    const int32_t** rows = NULL;
+    const int32_t** type_rows = NULL;
+    size_t* lens = NULL;
+    float* scores = NULL;
+    float* vecs = NULL;
+    rerank_item_t* order = NULL;
+
+    if (!root || root->type != VITNA_JSON_OBJECT) {
+        set_error(&e, 400, "invalid_request_error", "invalid_json", NULL, "The body must be a JSON object%s%s", doc ? "" : ": ", doc ? "" : jerr);
+        goto fail;
+    }
+    const char* model = vitna_json_as_string(vitna_json_get(root, "model"));
+    if (model && strcmp(model, api->model_id) != 0) {
+        set_error(&e, 404, "invalid_request_error", "model_not_found", "model", "The model `%s` does not exist. This server serves `%s`.", model,
+                  api->model_id);
+        goto fail;
+    }
+    for (size_t i = 0; i < root->u.object.count; i++) {
+        const char* k = root->u.object.members[i].key;
+        const vitna_json_value_t* v = root->u.object.members[i].value;
+        double d;
+        bool b;
+        if (strcmp(k, "model") == 0 || strcmp(k, "user") == 0) continue;
+        if (strcmp(k, "query") == 0) {
+            query_val = v;
+        } else if (strcmp(k, "documents") == 0) {
+            docs_val = v;
+        } else if (strcmp(k, "top_n") == 0) {
+            if (vitna_json_is_null(v)) continue;
+            if (!vitna_json_as_number(v, &d) || !integral(d) || d < 1) {
+                set_error(&e, 400, "invalid_request_error", "invalid_value", k, "`top_n` must be a positive integer");
+                goto fail;
+            }
+            top_n = (size_t)d;
+            has_top_n = true;
+        } else if (strcmp(k, "return_documents") == 0) {
+            if (vitna_json_is_null(v)) continue;
+            if (!vitna_json_as_bool(v, &b)) {
+                set_error(&e, 400, "invalid_request_error", "invalid_value", k, "`return_documents` must be true or false");
+                goto fail;
+            }
+            return_documents = b;
+        } else if (strcmp(k, "raw_scores") == 0) {
+            if (vitna_json_is_null(v)) continue;
+            if (!vitna_json_as_bool(v, &b)) {
+                set_error(&e, 400, "invalid_request_error", "invalid_value", k, "`raw_scores` must be true or false");
+                goto fail;
+            }
+            raw_scores = b;
+        } else {
+            note_ignored(&ignored, k);
+        }
+    }
+    if (!query_val || vitna_json_is_null(query_val)) {
+        set_error(&e, 400, "invalid_request_error", "missing_required_parameter", "query", "`query` is required");
+        goto fail;
+    }
+    if (query_val->type != VITNA_JSON_STRING) {
+        set_error(&e, 400, "invalid_request_error", "invalid_value", "query", "`query` must be a string");
+        goto fail;
+    }
+    if (!docs_val || vitna_json_is_null(docs_val)) {
+        set_error(&e, 400, "invalid_request_error", "missing_required_parameter", "documents", "`documents` is required");
+        goto fail;
+    }
+    if (docs_val->type != VITNA_JSON_ARRAY) {
+        set_error(&e, 400, "invalid_request_error", "invalid_value", "documents", "`documents` must be an array of strings or {text} objects");
+        goto fail;
+    }
+    n = docs_val->u.array.count;
+    if (n == 0 || n > EMBED_MAX_INPUTS) {
+        set_error(&e, 400, "invalid_request_error", "invalid_value", "documents", "`documents` must hold from 1 to %d documents", EMBED_MAX_INPUTS);
+        goto fail;
+    }
+    doc_ptrs = (const char**)malloc(n * sizeof(char*));
+    doc_lens = (size_t*)malloc(n * sizeof(size_t));
+    if (!doc_ptrs || !doc_lens) {
+        set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+        goto fail;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const vitna_json_value_t* item = docs_val->u.array.items[i];
+        if (item->type == VITNA_JSON_STRING) {
+            doc_ptrs[i] = item->u.string.ptr;
+            doc_lens[i] = item->u.string.len;
+        } else if (item->type == VITNA_JSON_OBJECT) {
+            const vitna_json_value_t* tv = vitna_json_get(item, "text");
+            if (!tv || tv->type != VITNA_JSON_STRING) {
+                set_error(&e, 400, "invalid_request_error", "invalid_value", "documents", "each document object must have a string `text` field");
+                goto fail;
+            }
+            doc_ptrs[i] = tv->u.string.ptr;
+            doc_lens[i] = tv->u.string.len;
+        } else {
+            set_error(&e, 400, "invalid_request_error", "invalid_value", "documents", "each document must be a string or an object with `text`");
+            goto fail;
+        }
+    }
+
+    order = (rerank_item_t*)malloc(n * sizeof(rerank_item_t));
+    if (!order) {
+        set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+        goto fail;
+    }
+
+    if (enc->cfg.is_reranker) {
+        n_tok_lists = n;
+        ids = (vitna_token_list_t*)calloc(n, sizeof(vitna_token_list_t));
+        tids = (vitna_token_list_t*)calloc(n, sizeof(vitna_token_list_t));
+        rows = (const int32_t**)malloc(n * sizeof(int32_t*));
+        type_rows = (const int32_t**)malloc(n * sizeof(int32_t*));
+        lens = (size_t*)malloc(n * sizeof(size_t));
+        scores = (float*)malloc(n * sizeof(float));
+        if (!ids || !tids || !rows || !type_rows || !lens || !scores) {
+            set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+            goto fail;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!vitna_tokenizer_encode_pair(api->tok, query_val->u.string.ptr, query_val->u.string.len,
+                                             doc_ptrs[i], doc_lens[i], &ids[i], &tids[i])) {
+                set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+                goto fail;
+            }
+            if (ids[i].count > enc->cfg.max_tokens) {
+                set_error(&e, 400, "invalid_request_error", "context_length_exceeded", "documents",
+                          "This model reads at most %zu tokens per (query, document) pair, and documents[%zu] produces %zu tokens.",
+                          enc->cfg.max_tokens, i, ids[i].count);
+                goto fail;
+            }
+            rows[i] = ids[i].ids;
+            type_rows[i] = enc->cfg.type_vocab > 1 ? tids[i].ids : NULL;
+            lens[i] = ids[i].count;
+            tokens += ids[i].count;
+        }
+        if (tokens > EMBED_MAX_TOKENS) {
+            set_error(&e, 400, "invalid_request_error", "invalid_value", "documents",
+                      "These pairs are %zu tokens together, and one request may hold %d. Send fewer documents per request.", tokens, EMBED_MAX_TOKENS);
+            goto fail;
+        }
+        vitna_mutex_lock(&api->embed_lock);
+        const bool ran = vitna_encoder_rerank(enc, rows, enc->cfg.type_vocab > 1 ? type_rows : NULL, lens, n, scores);
+        vitna_mutex_unlock(&api->embed_lock);
+        if (!ran) {
+            set_error(&e, 500, "server_error", NULL, NULL, "reranker execution failed");
+            goto fail;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!isfinite(scores[i])) {
+                set_error(&e, 500, "server_error", NULL, NULL, "the model produced a value that is not a finite number");
+                goto fail;
+            }
+            order[i].index = i;
+            order[i].score = raw_scores ? (double)scores[i] : (1.0 / (1.0 + exp(-(double)scores[i])));
+        }
+    } else {
+        /* Bi-encoder cosine similarity reranking over normalized query + document embeddings. */
+        n_tok_lists = n + 1;
+        ids = (vitna_token_list_t*)calloc(n_tok_lists, sizeof(vitna_token_list_t));
+        rows = (const int32_t**)malloc(n_tok_lists * sizeof(int32_t*));
+        lens = (size_t*)malloc(n_tok_lists * sizeof(size_t));
+        vecs = (float*)malloc(n_tok_lists * H * sizeof(float));
+        if (!ids || !rows || !lens || !vecs) {
+            set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+            goto fail;
+        }
+        if (!vitna_tokenizer_encode(api->tok, query_val->u.string.ptr, query_val->u.string.len, &ids[0])) {
+            set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+            goto fail;
+        }
+        if (ids[0].count > enc->cfg.max_tokens) {
+            set_error(&e, 400, "invalid_request_error", "context_length_exceeded", "query",
+                      "This model reads at most %zu tokens a text, and query is %zu tokens.", enc->cfg.max_tokens, ids[0].count);
+            goto fail;
+        }
+        rows[0] = ids[0].ids;
+        lens[0] = ids[0].count;
+        tokens += ids[0].count;
+        for (size_t i = 0; i < n; i++) {
+            if (!vitna_tokenizer_encode(api->tok, doc_ptrs[i], doc_lens[i], &ids[i + 1])) {
+                set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+                goto fail;
+            }
+            if (ids[i + 1].count > enc->cfg.max_tokens) {
+                set_error(&e, 400, "invalid_request_error", "context_length_exceeded", "documents",
+                          "This model reads at most %zu tokens a text, and documents[%zu] is %zu tokens.", enc->cfg.max_tokens, i, ids[i + 1].count);
+                goto fail;
+            }
+            rows[i + 1] = ids[i + 1].ids;
+            lens[i + 1] = ids[i + 1].count;
+            tokens += ids[i + 1].count;
+        }
+        if (tokens > EMBED_MAX_TOKENS) {
+            set_error(&e, 400, "invalid_request_error", "invalid_value", "documents",
+                      "These texts are %zu tokens together, and one request may hold %d. Send fewer documents per request.", tokens, EMBED_MAX_TOKENS);
+            goto fail;
+        }
+        vitna_mutex_lock(&api->embed_lock);
+        const bool ran = vitna_encoder_embed(enc, rows, lens, n_tok_lists, enc->cfg.pooling, true, vecs, NULL);
+        vitna_mutex_unlock(&api->embed_lock);
+        if (!ran) {
+            set_error(&e, 500, "server_error", NULL, NULL, "embedding execution failed");
+            goto fail;
+        }
+        const float* qv = vecs;
+        for (size_t i = 0; i < n; i++) {
+            const float* dv = vecs + (i + 1) * H;
+            double dot = 0.0;
+            for (size_t k = 0; k < H; k++) dot += (double)qv[k] * (double)dv[k];
+            if (!isfinite(dot)) {
+                set_error(&e, 500, "server_error", NULL, NULL, "the model produced a value that is not a finite number");
+                goto fail;
+            }
+            order[i].index = i;
+            order[i].score = dot;
+        }
+    }
+
+    qsort(order, n, sizeof(rerank_item_t), cmp_rerank_item);
+    const size_t k_out = (has_top_n && top_n < n) ? top_n : n;
+    char req_id[48];
+    vitna_mutex_lock(&api->lock);
+    const uint64_t uid = fresh_u64(api);
+    vitna_mutex_unlock(&api->lock);
+    snprintf(req_id, sizeof(req_id), "rerank-%016llx", (unsigned long long)uid);
+
+    vitna_sb_printf(&out, "{\"id\":\"%s\",\"model\":", req_id);
+    vitna_sb_json_string(&out, (const unsigned char*)api->model_id, strlen(api->model_id));
+    vitna_sb_puts(&out, ",\"results\":[");
+    for (size_t i = 0; i < k_out; i++) {
+        const size_t idx = order[i].index;
+        vitna_sb_printf(&out, "%s{\"index\":%zu,\"relevance_score\":%.9g", i ? "," : "", idx, order[i].score);
+        if (return_documents) {
+            vitna_sb_puts(&out, ",\"document\":{\"text\":");
+            vitna_sb_json_string(&out, (const unsigned char*)doc_ptrs[idx], doc_lens[idx]);
+            vitna_sb_puts(&out, "}");
+        }
+        vitna_sb_puts(&out, "}");
+    }
+    vitna_sb_printf(&out, "],\"usage\":{\"prompt_tokens\":%zu,\"total_tokens\":%zu}}", tokens, tokens);
+    if (!out.ok) {
+        set_error(&e, 500, "server_error", NULL, NULL, "out of memory");
+        goto fail;
+    }
+    if (api->checkpoint_sha256[0]) vitna_sb_printf(&headers, "x-vitna-checkpoint-sha256: %s\r\n", api->checkpoint_sha256);
+    if (ignored.len) vitna_sb_printf(&headers, "x-vitna-ignored: %s\r\n", ignored.data);
+    respond(sink, 200, headers.len ? headers.data : NULL, out.data, out.len);
+    r.prompt_tokens = tokens;
+    goto done;
+
+fail:
+    r.status = respond_error(sink, &e);
+done:
+    for (size_t i = 0; ids && i < n_tok_lists; i++) vitna_token_list_free(&ids[i]);
+    for (size_t i = 0; tids && i < n_tok_lists; i++) vitna_token_list_free(&tids[i]);
+    free(ids);
+    free(tids);
+    free(rows);
+    free(type_rows);
+    free(lens);
+    free(scores);
+    free(vecs);
+    free(order);
+    free(doc_ptrs);
+    free(doc_lens);
+    vitna_sb_free(&ignored);
+    vitna_sb_free(&out);
+    vitna_sb_free(&headers);
+    vitna_json_free(doc);
+    return r;
+}
+
 /* The body as a JSON object naming this server's model, if it names one;
  * NULL, with the error set, otherwise. */
 static const vitna_json_value_t* request_root(const vitna_api_t* api, vitna_json_doc_t* doc, const char* jerr, api_error_t* e) {
@@ -2896,6 +3203,7 @@ vitna_api_result_t vitna_api_handle(vitna_api_t* api, const char* method, const 
     bool chat = strcmp(route, "/v1/chat/completions") == 0;
     bool completions = strcmp(route, "/v1/completions") == 0;
     bool embeddings = strcmp(route, "/v1/embeddings") == 0;
+    bool rerank = strcmp(route, "/v1/rerank") == 0;
     bool messages = strcmp(route, "/v1/messages") == 0;
     bool count = strcmp(route, "/v1/messages/count_tokens") == 0;
     bool responses = strcmp(route, "/v1/responses") == 0;
@@ -2915,8 +3223,18 @@ vitna_api_result_t vitna_api_handle(vitna_api_t* api, const char* method, const 
             const vitna_encoder_config_t* c = &api->encoder->cfg;
             vitna_sb_puts(&b, "{\"ok\":true,\"engine\":\"vitna-anchor\",\"model\":");
             vitna_sb_json_string(&b, (const unsigned char*)api->model_id, strlen(api->model_id));
-            vitna_sb_printf(&b, ",\"generation\":false,\"embeddings\":true,\"dimensions\":%zu,\"max_tokens\":%zu,\"pooling\":\"%s\",\"normalized\":%s,\"threads\":%zu",
-                            c->hidden, c->max_tokens, c->pooling == VITNA_POOL_CLS ? "cls" : "mean", c->normalize ? "true" : "false", api->encoder->threads);
+            if (c->is_reranker) {
+                vitna_sb_printf(&b, ",\"generation\":false,\"embeddings\":false,\"rerank\":true,\"dimensions\":%zu,\"max_tokens\":%zu,\"threads\":%zu",
+                                c->hidden, c->max_tokens, api->encoder->threads);
+            } else {
+                vitna_sb_printf(&b, ",\"generation\":false,\"embeddings\":true,\"dimensions\":%zu,\"max_tokens\":%zu,\"pooling\":\"%s\",\"normalized\":%s,\"threads\":%zu",
+                                c->hidden, c->max_tokens, c->pooling == VITNA_POOL_CLS ? "cls" : "mean", c->normalize ? "true" : "false", api->encoder->threads);
+            }
+            if (vitna_encoder_on_gpu(api->encoder)) {
+                const char* dev = vitna_encoder_device(api->encoder);
+                vitna_sb_puts(&b, ",\"device\":");
+                vitna_sb_json_string(&b, (const unsigned char*)dev, strlen(dev));
+            }
             if (api->checkpoint_sha256[0]) vitna_sb_printf(&b, ",\"checkpoint_sha256\":\"%s\"", api->checkpoint_sha256);
             vitna_sb_puts(&b, "}");
         } else if (api) {
@@ -2947,20 +3265,19 @@ vitna_api_result_t vitna_api_handle(vitna_api_t* api, const char* method, const 
         vitna_sb_free(&b);
         return r;
     }
-    if ((generates || embeddings) && !post) {
+    if ((generates || embeddings || rerank) && !post) {
         set_error(&e, 405, "invalid_request_error", "method_not_allowed", NULL, "%s takes POST", route);
         r.status = respond_error_as(sink, &e, kind);
         return r;
     }
-    if (generates || embeddings) {
+    if (generates || embeddings || rerank) {
         if (!api) {
             set_error(&e, 501, "not_implemented", "no_model", NULL, NO_MODEL_MESSAGE);
             r.status = respond_error_as(sink, &e, kind);
             return r;
         }
-        /* A model does one or the other: an embedding model generates no
-         * text, and a model that generates is not served as an embedding
-         * model, whose pooling and training it does not have. */
+        /* A model does one or the other: an encoder/reranker generates no
+         * text, and a generative model does not serve /v1/embeddings or /v1/rerank. */
         if (embeddings && !api->encoder) {
             set_error(&e, 404, "invalid_request_error", "model_not_supported", "model",
                       "The model `%s` generates text and produces no embeddings. Start the server with an embedding model to serve /v1/embeddings.",
@@ -2968,13 +3285,33 @@ vitna_api_result_t vitna_api_handle(vitna_api_t* api, const char* method, const 
             r.status = respond_error(sink, &e);
             return r;
         }
-        if (!embeddings && api->encoder) {
+        if (embeddings && api->encoder->cfg.is_reranker) {
             set_error(&e, 404, "invalid_request_error", "model_not_supported", "model",
-                      "The model `%s` produces embeddings and generates no text. Send it to /v1/embeddings.", api->model_id);
+                      "The model `%s` is a cross-encoder reranker and produces no standalone embeddings. Send requests to /v1/rerank.",
+                      api->model_id);
+            r.status = respond_error(sink, &e);
+            return r;
+        }
+        if (rerank && !api->encoder) {
+            set_error(&e, 404, "invalid_request_error", "model_not_supported", "model",
+                      "The model `%s` generates text and does not support /v1/rerank. Start the server with an encoder or reranker model.",
+                      api->model_id);
+            r.status = respond_error(sink, &e);
+            return r;
+        }
+        if (generates && api->encoder) {
+            if (api->encoder->cfg.is_reranker) {
+                set_error(&e, 404, "invalid_request_error", "model_not_supported", "model",
+                          "The model `%s` is a reranker and generates no text. Send it to /v1/rerank.", api->model_id);
+            } else {
+                set_error(&e, 404, "invalid_request_error", "model_not_supported", "model",
+                          "The model `%s` produces embeddings and generates no text. Send it to /v1/embeddings.", api->model_id);
+            }
             r.status = respond_error_as(sink, &e, kind);
             return r;
         }
         if (embeddings) return embeddings_route(api, body, body_len, sink);
+        if (rerank) return rerank_route(api, body, body_len, sink);
         if (count || input_tokens) return count_tokens_route(api, kind, body, body_len, sink);
         return generate_route(api, kind, body, body_len, sink);
     }

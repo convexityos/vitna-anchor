@@ -55,6 +55,13 @@ size_t vitna_wordpiece_vocab_size(const vitna_wordpiece_t* t);
 /** Encode len bytes of UTF-8 text, the post-processor's tokens included, appending ids to out. False only if memory runs out. */
 bool vitna_wordpiece_encode(const vitna_wordpiece_t* t, const char* text, size_t len, vitna_token_list_t* out);
 
+/**
+ * Encode a pair of texts as [CLS] a [SEP] b [SEP]. When type_ids_out is
+ * non-NULL, appends 0 for [CLS] a [SEP] and 1 for b [SEP].
+ */
+bool vitna_wordpiece_encode_pair(const vitna_wordpiece_t* t, const char* a, size_t a_len, const char* b, size_t b_len,
+                                 vitna_token_list_t* out, vitna_token_list_t* type_ids_out);
+
 /** The text the normalizer makes of len bytes, as a new buffer of *out_len bytes the caller frees, or NULL if memory runs out. */
 unsigned char* vitna_wordpiece_normalize(const vitna_wordpiece_t* t, const char* text, size_t len, size_t* out_len);
 

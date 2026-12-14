@@ -369,6 +369,28 @@ bool vitna_wordpiece_encode(const vitna_wordpiece_t* t, const char* text, size_t
     return true;
 }
 
+bool vitna_wordpiece_encode_pair(const vitna_wordpiece_t* t, const char* a, size_t a_len, const char* b, size_t b_len,
+                                 vitna_token_list_t* out, vitna_token_list_t* type_ids_out) {
+    const size_t start = out->count;
+    if (!vitna_wordpiece_encode(t, a, a_len, out)) return false;
+    if (type_ids_out) {
+        for (size_t i = start; i < out->count; i++) {
+            if (!vitna_token_list_push(type_ids_out, 0)) return false;
+        }
+    }
+    const size_t b_start = out->count;
+    if (!encode_text(t, (const unsigned char*)b, b_len, out)) return false;
+    for (size_t i = 0; i < t->n_after; i++) {
+        if (!vitna_token_list_push(out, t->after[i])) return false;
+    }
+    if (type_ids_out) {
+        for (size_t i = b_start; i < out->count; i++) {
+            if (!vitna_token_list_push(type_ids_out, 1)) return false;
+        }
+    }
+    return true;
+}
+
 /* --- Loading --- */
 
 static bool errf(char* err, size_t err_len, const char* msg, const char* detail) {
