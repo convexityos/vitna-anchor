@@ -30,6 +30,9 @@ extern "C" {
 /** e^x: +inf above 88.7228, 0 below -87.3365, NaN for NaN. */
 float vitna_exp_exact(float x);
 
+/** 1 / (1 + vitna_exp_exact(-x)), identical bit-for-bit on CPU and GPU. */
+float vitna_sigmoid_exact(float x);
+
 /** out[i] = (g[i] / (1 + vitna_exp_exact(-g[i]))) * u[i]: SiLU of the gate
     times the up projection, as the GPU's experts compute it. out may be g. */
 void vitna_silu_mul_exact(const float* g, const float* u, float* out, size_t n);
@@ -40,6 +43,13 @@ void vitna_silu_mul_exact(const float* g, const float* u, float* out, size_t n);
  * CPU host routing and GPU on-device static-resident routing agree bit for bit.
  */
 void vitna_route_softmax_exact(const float* logits, size_t n, const int32_t* order, size_t k, bool renormalize, float* weights);
+
+/**
+ * Router sigmoid weights for the k selected experts order[0..k-1] over n
+ * router logits, with optional renormalization and routed_scaling_factor,
+ * matching GPU on-device static-resident sigmoid routing bit for bit.
+ */
+void vitna_route_sigmoid_exact(const float* logits, size_t n, const int32_t* order, size_t k, bool renormalize, float scaling_factor, float* weights);
 
 #ifdef __cplusplus
 }

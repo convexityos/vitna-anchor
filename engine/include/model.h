@@ -43,10 +43,15 @@
 extern "C" {
 #endif
 
+/* Maximum layers supported for per-layer dense/MoE masks. */
+#define VITNA_MAX_LAYERS 256
+
 typedef struct {
     size_t n_layers;
     size_t hidden;
-    size_t intermediate;
+    size_t intermediate;       /* expert intermediate width (or dense width for non-MoE models) */
+    size_t dense_intermediate; /* dense MLP intermediate width (equals intermediate for pure dense models) */
+    size_t shared_intermediate;/* shared expert intermediate width (0 if none) */
     size_t n_heads;
     size_t n_kv_heads;
     size_t head_dim;
@@ -58,10 +63,14 @@ typedef struct {
     bool qk_norm;             /* RMSNorm over the query and key projections (OLMoE, Qwen3) */
     bool qk_norm_per_head;    /* each head's head_dim values alone, every head with the same head_dim weights (Qwen3);
                                  else all the heads' values at once (OLMoE) */
-    size_t n_experts;         /* experts in each layer's MLP; 0 for a dense model */
+    size_t n_experts;         /* experts in each MoE layer's MLP; 0 for a pure dense model */
     size_t n_experts_used;    /* experts each token goes through */
-    bool renormalize;         /* the experts' weights divided by their sum (norm_topk_prob: Qwen3's) */
+    size_t n_moe_layers;      /* count of layers where layer_is_moe[l] is true */
+    bool renormalize;         /* the experts' weights divided by their sum (norm_topk_prob) */
+    bool sigmoid_routing;     /* sigmoid router scoring (scoring_func "sigmoid", e.g. DeepSeek-V3) */
+    float routed_scaling_factor; /* multiplier applied to routed expert weights (default 1.0) */
     bool qwen3;               /* model_type qwen3_moe, whose chat template the server writes (chat.h) */
+    uint8_t layer_is_moe[VITNA_MAX_LAYERS]; /* 1 if layer l uses MoE, 0 if dense MLP */
 } vitna_llama_config_t;
 
 typedef struct {
@@ -82,11 +91,17 @@ typedef struct {
 typedef struct {
     float* attn_norm;
     float* mlp_norm;
-    vitna_matrix_t q, k, v, o, gate, up, down;  /* gate, up and down for a dense model */
+    vitna_matrix_t q, k, v, o, gate, up, down;  /* gate, up and down for dense layers */
     float* q_norm;            /* qk_norm: over all n_heads * head_dim values of q, or head_dim with qk_norm_per_head */
     float* k_norm;            /* and all n_kv_heads * head_dim of k, or head_dim */
+    bool is_moe;              /* true when this layer runs routed experts; false when dense MLP */
+    bool has_shared_expert;   /* true when this MoE layer also runs an always-active shared expert */
+    bool has_shared_gate;     /* true when shared_expert output is scaled by sigmoid(shared_gate . xn) */
     vitna_matrix_t router;    /* a mixture of experts: n_experts x hidden */
+    float* router_bias;       /* optional [n_experts] e_score_correction_bias for sigmoid routing */
     vitna_expert_t* experts;  /* [n_experts] */
+    vitna_expert_t shared_expert; /* always-active shared expert (gate, up, down) */
+    vitna_matrix_t shared_gate;   /* optional [1, hidden] sigmoid gate for shared_expert (qwen2_moe) */
 } vitna_llama_layer_t;
 
 /* The model's state on a GPU, in model_cuda.cu. */
@@ -156,6 +171,10 @@ typedef struct {
      * another order than a token at a time's (model_cuda.cu, FAST_ROWS), and
      * single-token static-resident decode through fast quantized kernels. */
     bool gpu_fast;
+    /* --precision fast on CPU: quantized-activation Q8_K / Q8_0 AVX2 integer
+     * dot products (maddubs) for Q4_K, Q5_K, Q6_K, and Q8_0 weights. Default
+     * false keeps --precision exact bit-for-bit identical to gguf-py. */
+    bool cpu_fast;
     /* Read by vitna_llama_use_cuda for a mixture of experts: require all
      * experts to be pre-uploaded and statically resident in GPU VRAM without
      * LRU cache thrashing (--gpu-experts-static). Even when false, static
@@ -230,6 +249,14 @@ void vitna_llama_reset(vitna_llama_t* m);
  * again would compute. n larger than the positions filled changes nothing.
  */
 void vitna_llama_truncate(vitna_llama_t* m, size_t seq, size_t n);
+
+/**
+ * Copy the first n_tokens positions of sequence src_seq's key-value cache into
+ * dst_seq (across CPU memory or all GPU shards and host-staged KV layers) and
+ * set m->past[dst_seq] = n_tokens. Enables cross-sequence Radix prefix KV
+ * sharing with bit-exact parity. Returns false on invalid bounds or GPU error.
+ */
+bool vitna_llama_copy_prefix(vitna_llama_t* m, size_t dst_seq, size_t src_seq, size_t n_tokens);
 
 /**
  * Run one token at sequence seq's next position (m->past[seq]), adding its
@@ -405,6 +432,15 @@ bool vitna_llama_cuda_probe(char* err, size_t err_len);
  * the CPU; a caller that asked for the GPU should stop, not run it there.
  */
 bool vitna_llama_use_cuda(vitna_llama_t* m, size_t expert_cache_bytes, char* err, size_t err_len);
+
+/**
+ * Gate A13: move a loaded model's forward pass to one or more CUDA/HIP devices
+ * with pipeline-parallel layer splitting (gpu_plan.h). device_ids NULL or
+ * n_devices == 0 defaults to device 0. split_ratios NULL splits proportionally
+ * to usable VRAM.
+ */
+bool vitna_llama_use_cuda_plan(vitna_llama_t* m, size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                               const double* split_ratios, char* err, size_t err_len);
 
 /**
  * After vitna_llama_use_cuda, for a mixture of experts: each step runs some

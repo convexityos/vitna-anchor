@@ -139,14 +139,13 @@ test("--gpu-kv-layers is refused without --device cuda, and when it is not a cou
   }
 });
 
-test("--precision is refused without --device cuda for fast, and when it is neither exact nor fast, before anything is loaded", { skip }, () => {
+test("--precision accepts exact and fast on CPU and CUDA, and refuses anything else before anything is loaded", { skip }, () => {
   const dir = mkdtempSync(join(tmpdir(), "vitna-device-"));
   try {
     const base = ["logits", "--model", join(dir, "no-model"), "--ids", "1", "--out", join(dir, "logits.f32")];
     let r = run([...base, "--precision", "fast"]);
     assert.notEqual(r.status, 0);
-    assert.match(r.stderr, /--precision fast needs --device cuda/);
-    assert.doesNotMatch(r.stderr, /cannot read/, "refused before loading anything");
+    assert.match(r.stderr, /cannot read/, "CPU --precision fast is accepted and proceeds to load the model");
     r = run([...base, "--device", "cuda", "--precision", "half"]);
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /--precision is exact or fast, not half/);

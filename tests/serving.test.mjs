@@ -232,7 +232,7 @@ test("what it cannot do, it refuses by name", A3, async () => {
   const cases = [
     [{ n: 2 }, 400, "n"],
     [{ tools: [{ type: "function", function: { name: "f" } }] }, 400, "tools"],
-    [{ response_format: { type: "json_schema", json_schema: { name: "x", schema: { type: "object" } } } }, 400, "response_format"],
+    [{ response_format: { type: "json_schema", json_schema: { name: "x", schema: { type: "string", pattern: "^[a-z]+$" } } } }, 400, "response_format"],
     [{ logprobs: true }, 400, "logprobs"],
     [{ presence_penalty: 0.5 }, 400, "presence_penalty"],
     [{ logit_bias: { 5: 10 } }, 400, "logit_bias"],

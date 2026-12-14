@@ -16,6 +16,13 @@
       "name": "an OVHcloud b3-16 instance",
       "cpu": "4 vCPUs of an AMD EPYC (Milan)",
       "os": "Linux"
+    },
+    "ec2-g6.2xlarge-l4": {
+      "name": "an AWS EC2 g6.2xlarge instance with an NVIDIA L4",
+      "cpu": "AMD EPYC 7R13, 4 physical cores, 8 vCPUs, AVX2",
+      "memory": "30 GiB RAM (32 GB instance)",
+      "gpu": "NVIDIA L4, 23,034 MiB (24 GB), compute capability 8.9, driver 620.70.10, PCIe 4.0 x16",
+      "os": "Ubuntu Linux (CUDA 13.5)"
     }
   },
   "entries": [
@@ -380,6 +387,254 @@
       "result": { "printed": "0.77", "unit": "tokens a second (1 CPU thread)", "summary": "median", "n": 3, "runs": [0.7718, 0.7386, 0.8789] },
       "compare": [
         { "kind": "beside", "label": "llama.cpp b11433 (-ngl 0 -t 8, 8 CPU threads)", "printed": "6.61", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [6.11507, 6.2354, 7.49194] }
+      ]
+    },
+    {
+      "id": "v04-l4-bge-embed-cuda",
+      "date": "2026-12-14",
+      "gate": "A14 CUDA",
+      "what": "bge-small-en-v1.5 embeddings on an NVIDIA L4 GPU via CUDA encoder kernels beside 8 CPU threads on AMD EPYC 7R13",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "bge-small-en-v1.5",
+      "weights": "F32",
+      "device": "cuda",
+      "command": "vitna-anchor embed --model models/bge-small-en-v1.5 --timing --device cuda (256 passages, 49,471 tokens)",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "23,961", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [23992, 23942, 23961] },
+      "compare": [
+        { "kind": "before", "label": "8 CPU threads on AMD EPYC 7R13", "printed": "4,704", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [4709, 4704, 4704] }
+      ],
+      "factor": "5.1x"
+    },
+    {
+      "id": "v04-l4-bge-rerank-cuda",
+      "date": "2026-12-14",
+      "gate": "A14 rerank",
+      "what": "BAAI/bge-reranker-v2-m3 (568M 24-layer XLM-RoBERTa cross-encoder) reranking 32 documents on an NVIDIA L4 beside 8 CPU threads",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "bge-reranker-v2-m3",
+      "weights": "F16",
+      "device": "cuda",
+      "command": "vitna-anchor rerank --model models/bge-reranker-v2-m3 --query <text> --timing --device cuda (32 documents, 7,629 tokens)",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "2,129", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [2137, 2129, 2124] },
+      "also": [
+        { "printed": "3,582.7", "unit": "ms for 32 documents", "summary": "median", "n": 3, "runs": [3569.4, 3582.7, 3592.2] }
+      ],
+      "compare": [
+        { "kind": "before", "label": "8 CPU threads on AMD EPYC 7R13", "printed": "328", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [328, 327, 328] }
+      ],
+      "factor": "6.5x"
+    },
+    {
+      "id": "v04-l4-olmoe-static-cuda",
+      "date": "2026-12-14",
+      "gate": "v0.4 static VRAM",
+      "what": "OLMoE-1B-7B Q4_K_M static-resident on an NVIDIA L4 (all 1,024 experts in 3,720 MiB VRAM, 0 runtime PCIe copies) beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "OLMoE-1B-7B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/olmoe-1b-7b --weights models/olmoe-1b-7b-gguf/olmoe-1b-7b-0924-q4_k_m.gguf --prompt \"The capital of France is\" --max-new 129 --greedy --timing --ctx 512 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "226.9", "unit": "tokens a second, --precision fast", "summary": "median", "n": 3, "runs": [227.0148, 226.8037, 226.9272] },
+      "also": [
+        { "printed": "215.9", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [215.9874, 215.8522, 215.8708] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "273.0", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [273.6937, 273.5907, 271.7284] }
+      ]
+    },
+    {
+      "id": "v04-l4-qwen3-static-cuda",
+      "date": "2026-12-14",
+      "gate": "v0.4 static VRAM",
+      "what": "Qwen3-30B-A3B Q4_K_M (18.6 GB) static-resident on an NVIDIA L4 24 GB (all 6,144 experts in 16,740 MiB VRAM, 0 runtime PCIe copies) beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --prompt \"The capital of France is\" --max-new 129 --greedy --timing --ctx 512 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "75.7", "unit": "tokens a second, --precision fast", "summary": "median", "n": 3, "runs": [75.7318, 75.7828, 75.726] },
+      "also": [
+        { "printed": "75.0", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [74.9687, 74.9833, 74.8845] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "105.3", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [105.5782, 105.0541, 105.1516] }
+      ]
+    },
+    {
+      "id": "v04-l4-qwen3-prefill512-cuda",
+      "date": "2026-12-14",
+      "gate": "v0.4 static VRAM",
+      "what": "Qwen3-30B-A3B Q4_K_M reads a 512-token prompt statically on an NVIDIA L4 (--precision fast vs --precision exact and llama.cpp 6f57741)",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --ids-file <512 ids> --max-new 2 --greedy --timing --ctx 1024 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "1,245", "unit": "tokens a second, a prompt of 512 tokens", "summary": "median", "n": 3, "runs": [1239.4784, 1245.3754, 1247.7458] },
+      "compare": [
+        { "kind": "before", "label": "--precision exact", "printed": "391.5", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [391.4864, 391.8834, 390.298] },
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "3,376", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [3471.0588, 3336.3548, 3320.02] }
+      ],
+      "factor": "3.18x"
+    },
+    {
+      "id": "v04-l4-olmoe-cpu-mt",
+      "date": "2026-12-14",
+      "gate": "v0.4 CPU threads",
+      "what": "OLMoE-1B-7B Q4_K_M multi-threaded CPU decode (--threads 8) on AMD EPYC 7R13 (4 cores, 8 vCPUs) beside 1 thread and llama.cpp -ngl 0 -t 8",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "OLMoE-1B-7B",
+      "weights": "Q4_K_M",
+      "device": "cpu",
+      "command": "vitna-anchor generate --model models/olmoe-1b-7b --weights models/olmoe-1b-7b-gguf/olmoe-1b-7b-0924-q4_k_m.gguf --prompt \"The capital of France is\" --max-new 33 --greedy --timing --ctx 512 --threads 8",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "17.8", "unit": "tokens a second (8 CPU threads)", "summary": "median", "n": 3, "runs": [17.7705, 17.7719, 17.7336] },
+      "compare": [
+        { "kind": "before", "label": "1 CPU thread", "printed": "4.13", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [4.1267, 3.3771, 4.2303] },
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 0 -t 8)", "printed": "50.3", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [50.3849, 50.3226, 50.2885] }
+      ],
+      "factor": "4.3x"
+    },
+    {
+      "id": "v04-l4-qwen3-cpu-mt",
+      "date": "2026-12-14",
+      "gate": "v0.4 CPU threads",
+      "what": "Qwen3-30B-A3B Q4_K_M multi-threaded CPU decode (--threads 8) on AMD EPYC 7R13 (4 cores, 8 vCPUs) beside 1 thread and llama.cpp -ngl 0 -t 8",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cpu",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --prompt \"The capital of France is\" --max-new 17 --greedy --timing --ctx 512 --threads 8",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "6.90", "unit": "tokens a second (8 CPU threads)", "summary": "median", "n": 3, "runs": [6.9043, 6.8786, 6.9799] },
+      "compare": [
+        { "kind": "before", "label": "1 CPU thread", "printed": "1.58", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [1.289, 1.5807, 1.663] },
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 0 -t 8)", "printed": "18.3", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [18.2577, 18.3473, 18.3362] }
+      ],
+      "factor": "4.4x"
+    },
+    {
+      "id": "v04-l4-olmoe-static-cuda-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 CUDA fast decode",
+      "what": "OLMoE-1B-7B Q4_K_M static-resident on an NVIDIA L4 with fused Q8_1 dp4a matvecs, fused SwiGLU, single-warp QK-norm/RoPE, and CUDA graphs beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "OLMoE-1B-7B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/olmoe-1b-7b --weights models/olmoe-1b-7b-gguf/olmoe-1b-7b-0924-q4_k_m.gguf --prompt \"The capital of France is\" --max-new 129 --greedy --timing --ctx 512 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "272.5", "unit": "tokens a second, --precision fast", "summary": "median", "n": 3, "runs": [272.539, 272.5984, 272.4944] },
+      "also": [
+        { "printed": "215.0", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [215.0769, 214.9705, 214.8828] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "271.2", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [270.961, 273.067, 269.563] },
+        { "kind": "before", "label": "initial v0.4 static CUDA (--precision fast)", "printed": "226.9", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [227.0148, 226.8037, 226.9272] }
+      ]
+    },
+    {
+      "id": "v04-l4-qwen3-static-cuda-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 CUDA fast decode",
+      "what": "Qwen3-30B-A3B Q4_K_M static-resident on an NVIDIA L4 24 GB with vectorized Q4_K/Q6_K dp4a decode, fused QK-norm/RoPE, and CUDA graphs beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --prompt \"The capital of France is\" --max-new 129 --greedy --timing --ctx 512 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "103.4", "unit": "tokens a second, --precision fast", "summary": "median", "n": 3, "runs": [103.3442, 103.3944, 103.3838] },
+      "also": [
+        { "printed": "75.3", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [75.2536, 75.2576, 75.1693] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "104.9", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [105.245, 104.618, 104.75] },
+        { "kind": "before", "label": "initial v0.4 static CUDA (--precision fast)", "printed": "75.7", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [75.7318, 75.7828, 75.726] }
+      ]
+    },
+    {
+      "id": "v04-l4-olmoe-prefill512-cuda-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 INT8 TC prefill",
+      "what": "OLMoE-1B-7B Q4_K_M 512-token prompt prefill on an NVIDIA L4 with native sm_89 INT8 Tensor Core MMQ, deterministic Stream-K, and single-launch MoE expert GEMMs beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "OLMoE-1B-7B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/olmoe-1b-7b --weights models/olmoe-1b-7b-gguf/olmoe-1b-7b-0924-q4_k_m.gguf --ids-file <512 ids> --max-new 2 --greedy --timing --ctx 1024 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "11,165", "unit": "tokens a second, a prompt of 512 tokens", "summary": "median", "n": 3, "runs": [11113.5229, 11165.3873, 11206.689] },
+      "also": [
+        { "printed": "1,216", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [1216.3311, 1220.0905, 1214.7728] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "11,094", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [11955.1, 10966.2, 10359.7] }
+      ]
+    },
+    {
+      "id": "v04-l4-qwen3-prefill512-cuda-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 INT8 TC prefill",
+      "what": "Qwen3-30B-A3B Q4_K_M 512-token prompt prefill on an NVIDIA L4 with native sm_89 INT8 Tensor Core MMQ, deterministic Stream-K, dual-B fused SiLU-to-Q8_1 gate/up, and ballot MoE scatter beside llama.cpp 6f57741",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cuda",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --ids-file <512 ids> --max-new 2 --greedy --timing --ctx 1024 --device cuda --gpu-experts-static --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "3,204", "unit": "tokens a second, a prompt of 512 tokens", "summary": "median", "n": 3, "runs": [3229.8356, 3192.6967, 3204.4863] },
+      "also": [
+        { "printed": "395.6", "unit": "tokens a second, --precision exact", "summary": "median", "n": 3, "runs": [395.0822, 395.5944, 396.4696] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 99 -fa 1 -t 8)", "printed": "3,320", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [3480.08, 3196.58, 3283.89] },
+        { "kind": "before", "label": "initial v0.4 FP16 WMMA prefill (--precision fast)", "printed": "1,245", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [1239.4784, 1245.3754, 1247.7458] }
+      ]
+    },
+    {
+      "id": "v04-l4-olmoe-cpu-mt-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 CPU fast decode",
+      "what": "OLMoE-1B-7B Q4_K_M multi-threaded CPU decode (--threads 8 --precision fast) on AMD EPYC 7R13 with Q8_K integer AVX2 dot products and atomic spin-barrier thread pool beside llama.cpp -ngl 0 -t 8",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "OLMoE-1B-7B",
+      "weights": "Q4_K_M",
+      "device": "cpu",
+      "command": "vitna-anchor generate --model models/olmoe-1b-7b --weights models/olmoe-1b-7b-gguf/olmoe-1b-7b-0924-q4_k_m.gguf --prompt \"The capital of France is\" --max-new 33 --greedy --timing --ctx 512 --threads 8 --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "49.3", "unit": "tokens a second (8 CPU threads, --precision fast)", "summary": "median", "n": 3, "runs": [49.2839, 49.3087, 49.2807] },
+      "also": [
+        { "printed": "17.7", "unit": "tokens a second (8 CPU threads, --precision exact)", "summary": "median", "n": 3, "runs": [17.6716, 17.7469, 17.7207] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 0 -t 8)", "printed": "50.1", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [50.0869, 50.2019, 50.1373] },
+        { "kind": "before", "label": "initial v0.4 8-thread CPU (--precision exact)", "printed": "17.8", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [17.7705, 17.7719, 17.7336] }
+      ]
+    },
+    {
+      "id": "v04-l4-qwen3-cpu-mt-fast",
+      "date": "2026-12-14",
+      "gate": "v0.4 CPU fast decode",
+      "what": "Qwen3-30B-A3B Q4_K_M multi-threaded CPU decode (--threads 8 --precision fast) on AMD EPYC 7R13 with Q8_K integer AVX2 dot products and atomic spin-barrier thread pool beside llama.cpp -ngl 0 -t 8",
+      "machine": "ec2-g6.2xlarge-l4",
+      "model": "Qwen3-30B-A3B",
+      "weights": "Q4_K_M",
+      "device": "cpu",
+      "command": "vitna-anchor generate --model models/qwen3-30b-a3b --weights models/qwen3-30b-a3b-gguf/Qwen3-30B-A3B-Q4_K_M.gguf --prompt \"The capital of France is\" --max-new 17 --greedy --timing --ctx 512 --threads 8 --precision <fast|exact>",
+      "readme": "AWS EC2 L4 benchmarks (v0.4)",
+      "result": { "printed": "18.2", "unit": "tokens a second (8 CPU threads, --precision fast)", "summary": "median", "n": 3, "runs": [18.21, 18.1947, 18.1974] },
+      "also": [
+        { "printed": "7.13", "unit": "tokens a second (8 CPU threads, --precision exact)", "summary": "median", "n": 3, "runs": [7.1288, 7.1303, 7.1112] }
+      ],
+      "compare": [
+        { "kind": "beside", "label": "llama.cpp 6f57741 (-ngl 0 -t 8)", "printed": "18.3", "unit": "tokens a second", "summary": "mean", "n": 3, "runs": [18.2473, 18.3264, 18.3271] },
+        { "kind": "before", "label": "initial v0.4 8-thread CPU (--precision exact)", "printed": "6.90", "unit": "tokens a second", "summary": "median", "n": 3, "runs": [6.9043, 6.8786, 6.9799] }
       ]
     }
   ]

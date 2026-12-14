@@ -8,6 +8,9 @@
  */
 
 #include "encoder.h"
+#if defined(VITNA_CUDA)
+  #include "encoder_cuda.h"
+#endif
 #include "compat.h"
 #include "json.h"
 #include "kernels.h"
@@ -420,21 +423,23 @@ static void layer_norm(float* x, const float* w, const float* b, size_t n, float
 
 /* --- A pass: one group of texts through the model --- */
 
-/* Floats of scratch one thread's attention needs: a text's keys for one head,
- * transposed, and its scores, each its positions rounded up to eight. */
-static size_t scratch_floats(const vitna_encoder_config_t* cfg) {
-    return ((cfg->max_tokens + 7) & ~(size_t)7) * (cfg->head_dim + 1);
+/* Floats of scratch one thread's attention needs for a pass whose longest
+ * text has max_len tokens: its keys transposed and its scores, padded to 8. */
+static size_t scratch_floats(const vitna_encoder_config_t* cfg, size_t max_len) {
+    return ((max_len + 7) & ~(size_t)7) * (cfg->head_dim + 1);
 }
 
 typedef struct {
     vitna_encoder_t* e;
     size_t n;                    /* texts */
     const int32_t* const* ids;
+    const int32_t* const* type_ids;
     const size_t* lens;
     const size_t* offs;          /* each text's first row */
     size_t rows;
+    size_t scratch_stride;       /* per-worker attention scratch floats */
     float *x, *q, *k, *v, *ctx, *tmp, *up;
-    float* scores;               /* (workers + 1) x scratch_floats(): each thread's attention scratch */
+    float* scores;               /* (workers + 1) x scratch_stride: each thread's attention scratch */
     const vitna_encoder_layer_t* layer;
     /* the product in progress */
     const float* in;
@@ -463,18 +468,20 @@ static void dense(pass_t* p, const float* in, const vitna_dense_t* d, float* out
     pool_run(p->e->pool, (d->out + DENSE_CHUNK - 1) / DENSE_CHUNK, dense_task, p);
 }
 
-/* Each text's rows: word embedding plus token type 0, plus the position's,
- * in the order BertEmbeddings adds them, then LayerNorm. */
+/* Each text's rows: word embedding plus token type embedding, plus position
+ * embedding (offset by pad_token_id + 1 on RoBERTa/XLM-RoBERTa), then LayerNorm. */
 static void embed_task(void* c, size_t t, size_t worker) {
     (void)worker;
     const pass_t* p = (const pass_t*)c;
     const vitna_encoder_t* e = p->e;
     const size_t H = e->cfg.hidden;
+    const size_t pos_off = e->cfg.position_offset;
     for (size_t pos = 0; pos < p->lens[t]; pos++) {
         float* row = p->x + (p->offs[t] + pos) * H;
         const float* w = e->word + (size_t)p->ids[t][pos] * H;
-        const float* tt = e->token_type;
-        const float* pe = e->position + pos * H;
+        const size_t tid = (p->type_ids && p->type_ids[t]) ? (size_t)p->type_ids[t][pos] : 0;
+        const float* tt = e->token_type + tid * H;
+        const float* pe = e->position + (pos + pos_off) * H;
         for (size_t i = 0; i < H; i++) row[i] = (w[i] + tt[i]) + pe[i];
         layer_norm(row, e->emb_ln_w, e->emb_ln_b, H, e->cfg.ln_eps);
     }
@@ -488,7 +495,7 @@ static void attention_task(void* c, size_t task, size_t worker) {
     const size_t H = cfg->hidden, dh = cfg->head_dim;
     const size_t t = task / cfg->n_heads, h = task % cfg->n_heads;
     const size_t L = p->lens[t], off = p->offs[t];
-    float* s = p->scores + worker * scratch_floats(cfg);
+    float* s = p->scores + worker * p->scratch_stride;
 #if defined(ENC_X86)
     if (simd_path() == 1) {
         const size_t at = off * H + h * dh;
@@ -555,8 +562,8 @@ static void gelu_task(void* c, size_t task, size_t worker) {
     }
 }
 
-static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const size_t* lens, size_t n, vitna_pooling_t pooling, bool normalize,
-                     float* out, float* norms) {
+static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const int32_t* const* type_ids, const size_t* lens, size_t n,
+                     vitna_pooling_t pooling, bool normalize, float* out, float* norms, float* logits_out) {
     const vitna_encoder_config_t* cfg = &e->cfg;
     const size_t H = cfg->hidden, I = cfg->intermediate;
     pass_t p;
@@ -564,14 +571,18 @@ static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const size_t
     p.e = e;
     p.n = n;
     p.ids = ids;
+    p.type_ids = type_ids;
     p.lens = lens;
     size_t* offs = (size_t*)malloc(n * sizeof(size_t));
     if (!offs) return false;
+    size_t max_len = 0;
     for (size_t t = 0; t < n; t++) {
         offs[t] = p.rows;
         p.rows += lens[t];
+        if (lens[t] > max_len) max_len = lens[t];
     }
     p.offs = offs;
+    p.scratch_stride = scratch_floats(cfg, max_len);
     const size_t workers = e->pool ? e->pool->workers : 0;
     p.x = (float*)malloc(p.rows * H * sizeof(float));
     p.q = (float*)malloc(p.rows * H * sizeof(float));
@@ -580,8 +591,9 @@ static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const size_t
     p.ctx = (float*)malloc(p.rows * H * sizeof(float));
     p.tmp = (float*)malloc(p.rows * H * sizeof(float));
     p.up = (float*)malloc(p.rows * I * sizeof(float));
-    p.scores = (float*)malloc((workers + 1) * scratch_floats(cfg) * sizeof(float));
-    const bool ok = p.x && p.q && p.k && p.v && p.ctx && p.tmp && p.up && p.scores;
+    p.scores = (float*)malloc((workers + 1) * p.scratch_stride * sizeof(float));
+    float* cls_buf = (logits_out && e->has_cls_dense) ? (float*)malloc(H * sizeof(float)) : NULL;
+    const bool ok = p.x && p.q && p.k && p.v && p.ctx && p.tmp && p.up && p.scores && (!logits_out || !e->has_cls_dense || cls_buf);
     if (ok) {
         const size_t row_tasks = (p.rows + ROW_CHUNK - 1) / ROW_CHUNK;
         pool_run(e->pool, n, embed_task, &p);
@@ -598,30 +610,45 @@ static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const size_t
             dense(&p, p.up, &p.layer->down, p.tmp);
             pool_run(e->pool, row_tasks, add_norm_out_task, &p);
         }
-        for (size_t t = 0; t < n; t++) {
-            float* o = out + t * H;
-            const float* first = p.x + offs[t] * H;
-            if (pooling == VITNA_POOL_CLS) {
-                memcpy(o, first, H * sizeof(float));
-            } else {
-                for (size_t i = 0; i < H; i++) {
-                    double s = 0.0;
-                    for (size_t r = 0; r < lens[t]; r++) s += first[r * H + i];
-                    o[i] = (float)(s / (double)lens[t]);
+        if (logits_out) {
+            for (size_t t = 0; t < n; t++) {
+                const float* cls = p.x + offs[t] * H;
+                const float* head_in = cls;
+                if (e->has_cls_dense) {
+                    for (size_t j = 0; j < H; j++) {
+                        cls_buf[j] = tanhf(dot(cls, e->cls_dense.w + j * H, H) + (e->cls_dense.b ? e->cls_dense.b[j] : 0.0f));
+                    }
+                    head_in = cls_buf;
                 }
+                logits_out[t] = dot(head_in, e->cls_out.w, H) + (e->cls_out.b ? e->cls_out.b[0] : 0.0f);
             }
-            double ss = 0.0;
-            for (size_t i = 0; i < H; i++) ss += (double)o[i] * o[i];
-            const double norm = sqrt(ss);
-            if (norms) norms[t] = (float)norm;
-            if (normalize) {
-                /* torch.nn.functional.normalize: divided by the norm, or by
-                 * 1e-12 when the norm is smaller. */
-                const float d = (float)(norm > 1e-12 ? norm : 1e-12);
-                for (size_t i = 0; i < H; i++) o[i] /= d;
+        } else {
+            for (size_t t = 0; t < n; t++) {
+                float* o = out + t * H;
+                const float* first = p.x + offs[t] * H;
+                if (pooling == VITNA_POOL_CLS) {
+                    memcpy(o, first, H * sizeof(float));
+                } else {
+                    for (size_t i = 0; i < H; i++) {
+                        double s = 0.0;
+                        for (size_t r = 0; r < lens[t]; r++) s += first[r * H + i];
+                        o[i] = (float)(s / (double)lens[t]);
+                    }
+                }
+                double ss = 0.0;
+                for (size_t i = 0; i < H; i++) ss += (double)o[i] * o[i];
+                const double norm = sqrt(ss);
+                if (norms) norms[t] = (float)norm;
+                if (normalize) {
+                    /* torch.nn.functional.normalize: divided by the norm, or by
+                     * 1e-12 when the norm is smaller. */
+                    const float d = (float)(norm > 1e-12 ? norm : 1e-12);
+                    for (size_t i = 0; i < H; i++) o[i] /= d;
+                }
             }
         }
     }
+    free(cls_buf);
     free(offs);
     free(p.x);
     free(p.q);
@@ -634,22 +661,106 @@ static bool run_pass(vitna_encoder_t* e, const int32_t* const* ids, const size_t
     return ok;
 }
 
-bool vitna_encoder_embed(vitna_encoder_t* e, const int32_t* const* ids, const size_t* lens, size_t n, vitna_pooling_t pooling,
-                         bool normalize, float* out, float* norms) {
+static bool validate_inputs(const vitna_encoder_t* e, const int32_t* const* ids, const int32_t* const* type_ids, const size_t* lens, size_t n) {
     for (size_t t = 0; t < n; t++) {
         if (lens[t] == 0 || lens[t] > e->cfg.max_tokens) return false;
         for (size_t i = 0; i < lens[t]; i++) {
             if (ids[t][i] < 0 || (size_t)ids[t][i] >= e->cfg.vocab) return false;
+            if (type_ids && type_ids[t] && (type_ids[t][i] < 0 || (size_t)type_ids[t][i] >= e->cfg.type_vocab)) return false;
         }
     }
+    return true;
+}
+
+bool vitna_encoder_embed_ex(vitna_encoder_t* e, const int32_t* const* ids, const int32_t* const* type_ids, const size_t* lens, size_t n,
+                            vitna_pooling_t pooling, bool normalize, float* out, float* norms) {
+    if (!validate_inputs(e, ids, type_ids, lens, n)) return false;
+    if (n == 0) return true;
+#if defined(VITNA_CUDA)
+    if (e->cuda) {
+        const size_t gpu_pass_rows = 8192;
+        for (size_t t0 = 0; t0 < n;) {
+            size_t t1 = t0, rows = 0;
+            while (t1 < n && (t1 == t0 || rows + lens[t1] <= gpu_pass_rows)) rows += lens[t1++];
+            if (!vitna_encoder_cuda_embed(e->cuda, ids + t0, type_ids ? type_ids + t0 : NULL, lens + t0, t1 - t0, pooling, normalize,
+                                          out + t0 * e->cfg.hidden, norms ? norms + t0 : NULL)) {
+                return false;
+            }
+            t0 = t1;
+        }
+        return true;
+    }
+#endif
     /* Texts in order, as many to a pass as fit in PASS_ROWS rows. */
     for (size_t t0 = 0; t0 < n;) {
         size_t t1 = t0, rows = 0;
         while (t1 < n && (t1 == t0 || rows + lens[t1] <= PASS_ROWS)) rows += lens[t1++];
-        if (!run_pass(e, ids + t0, lens + t0, t1 - t0, pooling, normalize, out + t0 * e->cfg.hidden, norms ? norms + t0 : NULL)) return false;
+        if (!run_pass(e, ids + t0, type_ids ? type_ids + t0 : NULL, lens + t0, t1 - t0, pooling, normalize,
+                      out + t0 * e->cfg.hidden, norms ? norms + t0 : NULL, NULL)) {
+            return false;
+        }
         t0 = t1;
     }
     return true;
+}
+
+bool vitna_encoder_embed(vitna_encoder_t* e, const int32_t* const* ids, const size_t* lens, size_t n, vitna_pooling_t pooling,
+                         bool normalize, float* out, float* norms) {
+    return vitna_encoder_embed_ex(e, ids, NULL, lens, n, pooling, normalize, out, norms);
+}
+
+bool vitna_encoder_rerank(vitna_encoder_t* e, const int32_t* const* ids, const int32_t* const* type_ids, const size_t* lens, size_t n,
+                          float* logits_out) {
+    if (!e->cfg.is_reranker || !validate_inputs(e, ids, type_ids, lens, n)) return false;
+    if (n == 0) return true;
+#if defined(VITNA_CUDA)
+    if (e->cuda) {
+        const size_t gpu_pass_rows = 8192;
+        for (size_t t0 = 0; t0 < n;) {
+            size_t t1 = t0, rows = 0;
+            while (t1 < n && (t1 == t0 || rows + lens[t1] <= gpu_pass_rows)) rows += lens[t1++];
+            if (!vitna_encoder_cuda_rerank(e->cuda, ids + t0, type_ids ? type_ids + t0 : NULL, lens + t0, t1 - t0, logits_out + t0)) return false;
+            t0 = t1;
+        }
+        return true;
+    }
+#endif
+    for (size_t t0 = 0; t0 < n;) {
+        size_t t1 = t0, rows = 0;
+        while (t1 < n && (t1 == t0 || rows + lens[t1] <= PASS_ROWS)) rows += lens[t1++];
+        if (!run_pass(e, ids + t0, type_ids ? type_ids + t0 : NULL, lens + t0, t1 - t0, VITNA_POOL_CLS, false, NULL, NULL, logits_out + t0)) {
+            return false;
+        }
+        t0 = t1;
+    }
+    return true;
+}
+
+bool vitna_encoder_use_cuda(vitna_encoder_t* e, int device_id, char* err, size_t err_len) {
+#if defined(VITNA_CUDA)
+    struct vitna_encoder_cuda* g = vitna_encoder_cuda_create(e, device_id, err, err_len);
+    if (!g) return false;
+    vitna_encoder_cuda_free(e->cuda);
+    e->cuda = g;
+    return true;
+#else
+    (void)e;
+    (void)device_id;
+    return fail(err, err_len, "this engine was built without the CUDA path%s%s", NULL, NULL);
+#endif
+}
+
+bool vitna_encoder_on_gpu(const vitna_encoder_t* e) {
+    return e && e->cuda != NULL;
+}
+
+const char* vitna_encoder_device(const vitna_encoder_t* e) {
+#if defined(VITNA_CUDA)
+    if (e && e->cuda) return vitna_encoder_cuda_device_name(e->cuda);
+#else
+    (void)e;
+#endif
+    return vitna_encoder_path();
 }
 
 /* --- Loading --- */
@@ -688,14 +799,23 @@ static bool cfg_size(const vitna_json_value_t* cfg, const char* key, size_t* out
     return true;
 }
 
+static bool ends_with(const char* s, const char* suffix) {
+    const size_t a = strlen(s), b = strlen(suffix);
+    return a >= b && strcmp(s + a - b, suffix) == 0;
+}
+
+static bool is_supported_encoder_type(const char* type) {
+    return type && (strcmp(type, "bert") == 0 || strcmp(type, "roberta") == 0 || strcmp(type, "xlm-roberta") == 0);
+}
+
 bool vitna_encoder_wanted(const char* dir) {
     char err[64];
     vitna_json_doc_t* doc = read_json(dir, "config.json", err, sizeof(err));
     if (!doc) return false;
     const char* type = vitna_json_as_string(vitna_json_get(vitna_json_root(doc), "model_type"));
-    const bool bert = type && strcmp(type, "bert") == 0;
+    const bool wanted = is_supported_encoder_type(type);
     vitna_json_free(doc);
-    return bert;
+    return wanted;
 }
 
 static bool read_config(vitna_encoder_t* e, const char* dir, char* err, size_t err_len) {
@@ -708,8 +828,8 @@ static bool read_config(vitna_encoder_t* e, const char* dir, char* err, size_t e
     const char* pos = vitna_json_as_string(vitna_json_get(cfg, "position_embedding_type"));
     bool ok = false;
     double d;
-    if (!type || strcmp(type, "bert") != 0) {
-        fail(err, err_len, "config.json: model_type is %s, and only bert is supported%s", type ? type : "missing", NULL);
+    if (!is_supported_encoder_type(type)) {
+        fail(err, err_len, "config.json: model_type is %s, and only bert, roberta and xlm-roberta are supported%s", type ? type : "missing", NULL);
     } else if (!act || strcmp(act, "gelu") != 0) {
         fail(err, err_len, "config.json: hidden_act is %s, and only gelu (its erf form) is supported%s", act ? act : "missing", NULL);
     } else if (pos && strcmp(pos, "absolute") != 0) {
@@ -718,35 +838,51 @@ static bool read_config(vitna_encoder_t* e, const char* dir, char* err, size_t e
                cfg_size(cfg, "num_attention_heads", &c->n_heads, true, err, err_len) &&
                cfg_size(cfg, "intermediate_size", &c->intermediate, true, err, err_len) && cfg_size(cfg, "vocab_size", &c->vocab, true, err, err_len) &&
                cfg_size(cfg, "max_position_embeddings", &c->max_positions, true, err, err_len)) {
-        c->type_vocab = 2;
+        c->is_roberta = strcmp(type, "roberta") == 0 || strcmp(type, "xlm-roberta") == 0;
+        c->type_vocab = c->is_roberta ? 1 : 2;
         if (!cfg_size(cfg, "type_vocab_size", &c->type_vocab, false, err, err_len)) {
             /* err is set */
         } else if (c->hidden % c->n_heads != 0) {
             fail(err, err_len, "config.json: num_attention_heads does not divide hidden_size%s%s", NULL, NULL);
         } else {
-            c->head_dim = c->hidden / c->n_heads;
-            c->max_tokens = c->max_positions;
-            /* BertConfig's default where config.json leaves it out. */
-            c->ln_eps = 1e-12f;
-            if (vitna_json_as_number(vitna_json_get(cfg, "layer_norm_eps"), &d)) c->ln_eps = (float)d;
-            ok = true;
+            size_t pad_id = c->is_roberta ? 1 : 0;
+            if (vitna_json_as_number(vitna_json_get(cfg, "pad_token_id"), &d) && d >= 0 && d == (double)(size_t)d) pad_id = (size_t)d;
+            c->position_offset = c->is_roberta ? pad_id + 1 : 0;
+            if (c->max_positions <= c->position_offset) {
+                fail(err, err_len, "config.json: max_position_embeddings is too small for pad_token_id%s%s", NULL, NULL);
+            } else {
+                c->head_dim = c->hidden / c->n_heads;
+                c->max_tokens = c->max_positions - c->position_offset;
+                c->ln_eps = c->is_roberta ? 1e-5f : 1e-12f;
+                if (vitna_json_as_number(vitna_json_get(cfg, "layer_norm_eps"), &d)) c->ln_eps = (float)d;
+                const vitna_json_value_t* archs = vitna_json_get(cfg, "architectures");
+                if (archs && archs->type == VITNA_JSON_ARRAY) {
+                    for (size_t i = 0; i < archs->u.array.count; i++) {
+                        const char* a = vitna_json_as_string(archs->u.array.items[i]);
+                        if (a && ends_with(a, "ForSequenceClassification")) c->is_reranker = true;
+                    }
+                }
+                ok = true;
+            }
         }
     }
     vitna_json_free(doc);
     return ok;
 }
 
-static bool ends_with(const char* s, const char* suffix) {
-    const size_t a = strlen(s), b = strlen(suffix);
-    return a >= b && strcmp(s + a - b, suffix) == 0;
-}
-
 /* sentence-transformers' modules.json: the transformer, one pooling module
  * and optionally Normalize, nothing else; the pooling module's config; and
- * sentence_bert_config.json's max_seq_length. */
+ * sentence_bert_config.json's max_seq_length. SequenceClassification rerankers
+ * ship without modules.json and use [CLS] into their classification head. */
 static bool read_sentence_config(vitna_encoder_t* e, const char* dir, char* err, size_t err_len) {
-    vitna_json_doc_t* doc = read_json(dir, "modules.json", err, err_len);
+    char ignore[64];
+    vitna_json_doc_t* doc = read_json(dir, "modules.json", ignore, sizeof(ignore));
     if (!doc) {
+        if (e->cfg.is_reranker) {
+            e->cfg.pooling = VITNA_POOL_CLS;
+            e->cfg.normalize = false;
+            return true;
+        }
         return fail(err, err_len, "no modules.json: this is not a sentence-transformers model, so the pooling it was trained with is not stated%s%s", NULL, NULL);
     }
     const vitna_json_value_t* mods = vitna_json_root(doc);
@@ -800,7 +936,6 @@ static bool read_sentence_config(vitna_encoder_t* e, const char* dir, char* err,
 
     /* sentence-transformers truncates a text to max_seq_length tokens, the
      * special ones included; a longer text is refused here instead. */
-    char ignore[64];
     vitna_json_doc_t* sb = read_json(dir, "sentence_bert_config.json", ignore, sizeof(ignore));
     if (sb) {
         double d;
@@ -863,9 +998,11 @@ bool vitna_encoder_load(vitna_encoder_t* e, const char* dir, size_t threads, cha
 
     const vitna_encoder_config_t* c = &e->cfg;
     const size_t H = c->hidden, I = c->intermediate;
-    /* BertModel's own checkpoints name the embeddings at the top; a
-     * checkpoint saved from a model with a head puts them under bert. */
-    const char* prefix = find(e, "", "embeddings.word_embeddings.weight") ? "" : "bert.";
+    /* Base checkpoints name the embeddings at the top; checkpoints saved from
+     * models with a classification head put them under bert. or roberta. */
+    const char* prefix = find(e, "", "embeddings.word_embeddings.weight") ? ""
+                         : find(e, "roberta.", "embeddings.word_embeddings.weight") ? "roberta."
+                         : "bert.";
     bool ok = (e->word = tensor(e, prefix, "embeddings.word_embeddings.weight", c->vocab, H, err, err_len)) &&
               (e->position = tensor(e, prefix, "embeddings.position_embeddings.weight", c->max_positions, H, err, err_len)) &&
               (e->token_type = tensor(e, prefix, "embeddings.token_type_embeddings.weight", c->type_vocab, H, err, err_len)) &&
@@ -899,6 +1036,36 @@ bool vitna_encoder_load(vitna_encoder_t* e, const char* dir, size_t threads, cha
 #undef DENSE
 #undef NORM
     }
+    if (ok && c->is_reranker) {
+        if (find(e, "", "classifier.out_proj.weight")) {
+            /* RoBERTa / XLM-RoBERTa sequence classification head: dense + tanh + out_proj. */
+            e->has_cls_dense = true;
+            e->cls_dense.out = H;
+            e->cls_dense.in = H;
+            e->cls_out.out = 1;
+            e->cls_out.in = H;
+            ok = (e->cls_dense.w = tensor(e, "", "classifier.dense.weight", H, H, err, err_len)) != NULL &&
+                 (e->cls_dense.b = tensor(e, "", "classifier.dense.bias", H, 0, err, err_len)) != NULL &&
+                 (e->cls_out.w = tensor(e, "", "classifier.out_proj.weight", 1, H, err, err_len)) != NULL &&
+                 (e->cls_out.b = tensor(e, "", "classifier.out_proj.bias", 1, 0, err, err_len)) != NULL;
+        } else if (find(e, "", "classifier.weight")) {
+            /* BERT sequence classification head: optional pooler.dense + tanh, then classifier. */
+            if (find(e, prefix, "pooler.dense.weight")) {
+                e->has_cls_dense = true;
+                e->cls_dense.out = H;
+                e->cls_dense.in = H;
+                ok = (e->cls_dense.w = tensor(e, prefix, "pooler.dense.weight", H, H, err, err_len)) != NULL &&
+                     (e->cls_dense.b = tensor(e, prefix, "pooler.dense.bias", H, 0, err, err_len)) != NULL;
+            }
+            e->cls_out.out = 1;
+            e->cls_out.in = H;
+            ok = ok &&
+                 (e->cls_out.w = tensor(e, "", "classifier.weight", 1, H, err, err_len)) != NULL &&
+                 (e->cls_out.b = tensor(e, "", "classifier.bias", 1, 0, err, err_len)) != NULL;
+        } else {
+            ok = fail(err, err_len, "reranker checkpoint has no classifier.out_proj.weight or classifier.weight%s%s", NULL, NULL);
+        }
+    }
     if (ok) {
         e->threads = threads ? threads : cpu_count();
         if (e->threads > 256) e->threads = 256;
@@ -910,6 +1077,9 @@ bool vitna_encoder_load(vitna_encoder_t* e, const char* dir, size_t threads, cha
 }
 
 void vitna_encoder_free(vitna_encoder_t* e) {
+#if defined(VITNA_CUDA)
+    vitna_encoder_cuda_free(e->cuda);
+#endif
     pool_free(e->pool);
     for (size_t i = 0; i < e->n_owned; i++) free(e->owned[i]);
     free(e->owned);

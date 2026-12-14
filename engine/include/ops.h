@@ -60,6 +60,41 @@ void vitna_matvec_multi_pool(vitna_pool_t* pool, const vitna_matvec_out_t* outs,
 /** The scalar loop alone, one row at a time: the reference the SIMD paths are tested against. */
 void vitna_matvec_scalar(const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);
 
+/** Pre-quantized activation block (256 elements) for --precision fast CPU K-quant dot products. */
+typedef struct {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+    int16_t bsums32[8];
+} vitna_q8k_block_t;
+
+/** Pre-quantized activation block (32 elements) for --precision fast CPU Q8_0 dot products. */
+typedef struct {
+    float d;
+    int8_t qs[32];
+} vitna_q8_0_block_t;
+
+/** True when dtype has a fused quantized-activation CPU fast path (Q4_K, Q5_K, Q6_K, Q8_0). */
+bool vitna_dtype_has_fast_cpu(vitna_dtype_t dtype);
+
+/** Quantize n float32 activations (multiple of 256) into n/256 Q8_K blocks. */
+void vitna_quantize_q8k(const float* x, vitna_q8k_block_t* dst, size_t n);
+
+/** Quantize n float32 activations (multiple of 32) into n/32 Q8_0 blocks. */
+void vitna_quantize_q8_0(const float* x, vitna_q8_0_block_t* dst, size_t n);
+
+/**
+ * --precision fast quantized-activation matvec using pre-quantized xk (for K-quants)
+ * or x8 (for Q8_0), falling back to exact vitna_matvec on xf for other dtypes or non-AVX2 CPUs.
+ */
+void vitna_matvec_q8(const void* w, vitna_dtype_t dtype, const vitna_q8k_block_t* xk, const vitna_q8_0_block_t* x8,
+                     const float* xf, float* y, size_t rows, size_t cols);
+
+/** --precision fast single-threaded and pooled matvec helpers (deterministic at any thread count). */
+void vitna_matvec_fast(const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);
+void vitna_matvec_pool_fast(vitna_pool_t* pool, const void* w, vitna_dtype_t dtype, const float* x, float* y, size_t rows, size_t cols);
+void vitna_matvec_multi_pool_fast(vitna_pool_t* pool, const vitna_matvec_out_t* outs, size_t n_out, const float* x, size_t cols);
+
 /** Which matvec path runs on this CPU: "avx2+fma", "neon" or "scalar". */
 const char* vitna_matvec_path(void);
 

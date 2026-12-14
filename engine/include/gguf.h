@@ -48,6 +48,11 @@ typedef struct {
     uint64_t context_length;
     uint64_t expert_count;
     uint64_t expert_used_count;
+    uint64_t expert_shared_count;
+    uint64_t expert_shared_feed_forward_length;
+    uint64_t leading_dense_block_count;
+    uint64_t expert_gating_func;  /* 1 = softmax, 2 = sigmoid, 0 = unspecified */
+    double expert_weights_scale;
     double rms_eps;               /* attention.layer_norm_rms_epsilon */
     double rope_freq_base;        /* rope.freq_base */
     size_t file_tensors;          /* tensors in the file, before experts are split out */

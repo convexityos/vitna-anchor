@@ -30,7 +30,7 @@ NVCC ?= nvcc
 CUDA_ARCH ?= native
 NVCCFLAGS ?= -O3
 CUDA_OBJ = cuda-obj
-OBJS = $(patsubst src/%.c,$(CUDA_OBJ)/%.o,$(SRCS)) $(CUDA_OBJ)/model_cuda.o
+OBJS = $(patsubst src/%.c,$(CUDA_OBJ)/%.o,$(SRCS)) $(CUDA_OBJ)/model_cuda.o $(CUDA_OBJ)/encoder_cuda.o
 LIB_OBJS = $(filter-out $(CUDA_OBJ)/main.o,$(OBJS))
 
 $(CUDA_OBJ):
@@ -42,7 +42,10 @@ $(CUDA_OBJ)/%.o: src/%.c | $(CUDA_OBJ)
 $(CUDA_OBJ)/unit_tests.o: tests/unit_tests.c | $(CUDA_OBJ)
 	$(CC) $(CFLAGS) -DVITNA_CUDA=1 -c $< -o $@
 
-$(CUDA_OBJ)/model_cuda.o: src/model_cuda.cu include/gpu_compat.h include/model_cuda.h include/model.h include/expert_stream.h | $(CUDA_OBJ)
+$(CUDA_OBJ)/model_cuda.o: src/model_cuda.cu include/gpu_compat.h include/gpu_plan.h include/model_cuda.h include/model.h include/expert_stream.h | $(CUDA_OBJ)
+	$(NVCC) $(NVCCFLAGS) -arch=$(CUDA_ARCH) -Iinclude -c $< -o $@
+
+$(CUDA_OBJ)/encoder_cuda.o: src/encoder_cuda.cu include/gpu_compat.h include/encoder_cuda.h include/encoder.h | $(CUDA_OBJ)
 	$(NVCC) $(NVCCFLAGS) -arch=$(CUDA_ARCH) -Iinclude -c $< -o $@
 
 $(TARGET): $(OBJS)
@@ -58,7 +61,7 @@ HIP_ARCH ?=
 HIPFLAGS ?= -O3
 HIP_OBJ = hip-obj
 HIP_ARCH_FLAG = $(if $(HIP_ARCH),--offload-arch=$(HIP_ARCH),)
-OBJS = $(patsubst src/%.c,$(HIP_OBJ)/%.o,$(SRCS)) $(HIP_OBJ)/model_hip.o
+OBJS = $(patsubst src/%.c,$(HIP_OBJ)/%.o,$(SRCS)) $(HIP_OBJ)/model_hip.o $(HIP_OBJ)/encoder_hip.o
 LIB_OBJS = $(filter-out $(HIP_OBJ)/main.o,$(OBJS))
 
 $(HIP_OBJ):
@@ -70,7 +73,10 @@ $(HIP_OBJ)/%.o: src/%.c | $(HIP_OBJ)
 $(HIP_OBJ)/unit_tests.o: tests/unit_tests.c | $(HIP_OBJ)
 	$(CC) $(CFLAGS) -DVITNA_CUDA=1 -DVITNA_HIP=1 -c $< -o $@
 
-$(HIP_OBJ)/model_hip.o: src/model_cuda.cu include/gpu_compat.h include/model_cuda.h include/model.h include/expert_stream.h | $(HIP_OBJ)
+$(HIP_OBJ)/model_hip.o: src/model_cuda.cu include/gpu_compat.h include/gpu_plan.h include/model_cuda.h include/model.h include/expert_stream.h | $(HIP_OBJ)
+	$(HIPCC) $(HIPFLAGS) $(HIP_ARCH_FLAG) -x hip -DVITNA_CUDA=1 -DVITNA_HIP=1 -Iinclude -c $< -o $@
+
+$(HIP_OBJ)/encoder_hip.o: src/encoder_cuda.cu include/gpu_compat.h include/encoder_cuda.h include/encoder.h | $(HIP_OBJ)
 	$(HIPCC) $(HIPFLAGS) $(HIP_ARCH_FLAG) -x hip -DVITNA_CUDA=1 -DVITNA_HIP=1 -Iinclude -c $< -o $@
 
 $(TARGET): $(OBJS)

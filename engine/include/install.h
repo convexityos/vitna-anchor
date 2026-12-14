@@ -26,7 +26,9 @@
 extern "C" {
 #endif
 
-#define VITNA_MAX_GPUS 8
+#ifndef VITNA_MAX_GPUS
+#define VITNA_MAX_GPUS 16
+#endif
 
 typedef struct {
     char name[128];

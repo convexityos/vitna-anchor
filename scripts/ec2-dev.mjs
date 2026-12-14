@@ -233,7 +233,7 @@ export function buildRunInstancesArgs({
   if (spot) {
     cmd.push('--instance-market-options', JSON.stringify({
       MarketType: 'spot',
-      SpotOptions: { SpotInstanceType: 'one-time', InstanceInterruptionBehavior: 'terminate' },
+      SpotOptions: { SpotInstanceType: 'persistent', InstanceInterruptionBehavior: 'stop' },
     }));
   }
   if (region) cmd.push('--region', region);
@@ -288,6 +288,7 @@ function findDevInstances(name, region) {
         keyName: inst.KeyName || null,
         launchTime: inst.LaunchTime || null,
         sgId: inst.SecurityGroups?.[0]?.GroupId || null,
+        spotRequestId: inst.SpotInstanceRequestId || null,
       });
     }
   }
@@ -504,6 +505,11 @@ async function cmdTerminate(opts) {
   if (list.length === 0) {
     console.log(`No instances tagged Name=${opts.name} to terminate.`);
     return;
+  }
+  const spotReqIds = list.map((i) => i.spotRequestId).filter(Boolean);
+  if (spotReqIds.length > 0) {
+    console.log(`Cancelling persistent Spot request(s) ${spotReqIds.join(', ')}...`);
+    runAws(['ec2', 'cancel-spot-instance-requests', '--spot-instance-request-ids', ...spotReqIds], { region: opts.region });
   }
   const ids = list.map((i) => i.id);
   console.log(`Terminating ${ids.join(', ')}...`);

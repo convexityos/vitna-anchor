@@ -61,6 +61,13 @@ size_t vitna_tokenizer_vocab_size(const vitna_tokenizer_t* tok);
 bool vitna_tokenizer_encode(const vitna_tokenizer_t* tok, const char* text, size_t len, vitna_token_list_t* out);
 
 /**
+ * Encode a pair of texts (query, document) for cross-encoder rerankers.
+ * When type_ids_out is non-NULL, appends one segment type_id per token.
+ */
+bool vitna_tokenizer_encode_pair(const vitna_tokenizer_t* tok, const char* a, size_t a_len, const char* b, size_t b_len,
+                                 vitna_token_list_t* out, vitna_token_list_t* type_ids_out);
+
+/**
  * The text the tokenizer's normalizer makes of len bytes: their NFC, or the
  * bytes as they are when it has none. Returns a new buffer of *out_len bytes,
  * which the caller frees, or NULL if memory runs out.
@@ -75,6 +82,9 @@ bool vitna_tokenizer_is_special(const vitna_tokenizer_t* tok, int32_t id);
 
 /** Whether the tokenizer is WordPiece, a BERT model's (wordpiece.h). */
 bool vitna_tokenizer_is_wordpiece(const vitna_tokenizer_t* tok);
+
+/** Whether the tokenizer is SentencePiece Unigram (unigram.h). */
+bool vitna_tokenizer_is_unigram(const vitna_tokenizer_t* tok);
 
 #ifdef __cplusplus
 }

@@ -21,7 +21,9 @@
 extern "C" {
 #endif
 
+#ifndef VITNA_MAX_GPUS
 #define VITNA_MAX_GPUS 16
+#endif
 
 /** Default VRAM headroom left free per GPU (512 MiB). */
 #define VITNA_GPU_DEFAULT_RESERVE ((size_t)512 << 20)

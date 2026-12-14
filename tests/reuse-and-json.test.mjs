@@ -203,7 +203,7 @@ test("JSON mode returns a JSON object where the same request without it returns 
   t.diagnostic(`${closed} of ${fixture.prompts.length + 3} JSON-mode replies closed their object within max_tokens; the rest were valid starts of one`);
 });
 
-test("JSON mode streams the same object, and a schema is refused rather than ignored", A6, async () => {
+test("JSON mode streams the same object, and an unsupported schema keyword is refused rather than ignored", A6, async () => {
   const body = { prompt: "Data:", max_tokens: 60, temperature: 0, response_format: { type: "json_object" } };
   const whole = await post("reuse", "/v1/completions", body);
   const res = await fetch(servers.reuse.base + "/v1/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, stream: true }) });
@@ -213,7 +213,7 @@ test("JSON mode streams the same object, and a schema is refused rather than ign
 
   const schema = await post("reuse", "/v1/chat/completions", {
     messages: [{ role: "user", content: "hi" }],
-    response_format: { type: "json_schema", json_schema: { name: "x", schema: { type: "object" } } },
+    response_format: { type: "json_schema", json_schema: { name: "x", schema: { type: "string", pattern: "^[a-z]+$" } } },
   });
   assert.equal(schema.status, 400);
   assert.equal(schema.json.error.param, "response_format");

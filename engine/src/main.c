@@ -2,12 +2,14 @@
  * main.c - CLI entry point for vitna-engine.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "compat.h"
 #include "crypto.h"
 #include "encoder.h"
+#include "gpu_plan.h"
 #include "install.h"
 #include "json.h"
 #include "kernels.h"
@@ -53,7 +55,8 @@ static void print_usage(const char* prog) {
     printf("  %s tokenize --model <dir> [--text <text>]\n", prog);
     printf("  %s normalize --model <dir> [--text <text>]\n", prog);
     printf("  %s chat-prompt (a JSON request on each line of stdin)\n", prog);
-    printf("  %s embed    --model <dir> [--text <text>] [--pooling cls|mean] [--threads <n>] [--timing]\n", prog);
+    printf("  %s embed    --model <dir> [--text <text>] [--pooling cls|mean] [--device cpu|cuda] [--threads <n>] [--timing]\n", prog);
+    printf("  %s rerank   --model <dir> --query <text> [--text <doc>] [--top-n <n>] [--raw-scores] [--device cpu|cuda] [--threads <n>] [--timing]\n", prog);
     printf("  %s serve    [--model <dir>] [--model-id <id>] [--host <ip>] [--port <port>] [--no-prefix-cache]\n", prog);
     printf("               [--speculate <k>] [--parallel <n>] [--threads <n>]\n");
     printf("  %s info     --model <file.safetensors>\n", prog);
@@ -72,8 +75,11 @@ static void print_usage(const char* prog) {
     printf("--expert-cache <MiB> reads a mixture of experts' experts from the drive as they are needed, with direct I/O,\n");
     printf("into a cache in memory of that size, rather than mapping them; the logits are the same, bit for bit. With\n");
     printf("--timing, generate also says how the cache did.\n");
-    printf("--device cpu|cuda runs the model on the CPU (the default) or on the first CUDA device, which needs an\n");
-    printf("engine built with the CUDA path. Asked for a device it cannot use, the engine says why and stops.\n");
+    printf("--device cpu|cuda|cuda:<ids> runs the model on the CPU (the default), on GPU 0, or split across\n");
+    printf("multiple GPUs (for example --device cuda:0,1), which needs an engine built with the CUDA or HIP path.\n");
+    printf("Asked for a device it cannot use, the engine says why and stops.\n");
+    printf("--gpu-split <w0,w1,...>, with --device cuda:<ids>, apportions model layers across those GPUs by\n");
+    printf("positive weights (default: proportional to each GPU's free VRAM after fixed embed/head and reserve).\n");
     printf("--threads <n> sets the CPU thread count for CPU decode and embeddings (default: sensible core count for\n");
     printf("decode, all processors for embeddings). Output logits and embeddings are bit-for-bit identical on any count.\n");
     printf("--gpu-expert-cache <MiB>, with --device cuda, is how much of the GPU holds a mixture of experts' experts, each\n");
@@ -90,9 +96,10 @@ static void print_usage(const char* prog) {
     printf("--gpu-kv-layers <n>, with --device cuda, keeps the key-value cache of a mixture of experts' first n layers on\n");
     printf("the GPU and the others' in page-locked host memory (default: as many on the GPU as it has room for beside\n");
     printf("the rest of the model and the least expert cache); the logits are the same, bit for bit, whatever n is.\n");
-    printf("--precision exact|fast, with --device cuda, for a mixture of experts: fast runs a prompt's chunks of 64\n");
-    printf("tokens or more through tiled matrix products and static-resident decode through fast quantized kernels,\n");
-    printf("whose sums run in another order, so its logits are close to exact's and not the same bits (default: exact).\n");
+    printf("--precision exact|fast selects arithmetic precision (default: exact). On CPU, fast uses quantized-activation\n");
+    printf("integer dot products for quantized weights (Q4_K/Q5_K/Q6_K/Q8_0). With --device cuda on a mixture of experts,\n");
+    printf("fast runs prompt chunks through tiled Tensor Core products and static-resident decode through dp4a kernels,\n");
+    printf("whose sums run in another order, so its logits are close to exact's and not the same bits.\n");
     printf("--ids-file <file> and --prompt-file <file> read --ids or --prompt from a file, for a prompt longer than\n");
     printf("a command line holds.\n\n");
     printf("run       prints the prompt's continuation as it is generated\n");
@@ -153,9 +160,11 @@ typedef struct {
     const char* out;
     const char* logits_out;
     const char* text;
+    const char* query;      /* rerank: query text */
     const char* model_id;
     const char* host;
     const char* device;
+    const char* gpu_split;
     const char* router_out;   /* tests of a mixture of experts: see routing_begin */
     const char* experts_out;
     const char* experts_in;
@@ -177,6 +186,8 @@ typedef struct {
     size_t speculate;
     size_t parallel;        /* serve: the requests it runs at once, each with a sequence of its own */
     size_t threads;         /* CPU thread count for decode and embeddings; 0 for default */
+    size_t top_n;           /* rerank: max ranked results to return (0 for all) */
+    bool raw_scores;        /* rerank: emit raw cross-encoder logits instead of sigmoid */
     const char* pooling;    /* embed: cls or mean in place of the model's pooling */
     vitna_sampling_t sampling;
 } args_t;
@@ -254,9 +265,12 @@ static bool parse_args(int argc, char** argv, args_t* a) {
         else if (TAKE("--out")) a->out = v;
         else if (TAKE("--logits-out")) a->logits_out = v;
         else if (TAKE("--text")) a->text = v;
+        else if (TAKE("--query")) a->query = v;
+        else if (TAKE("--top-n")) a->top_n = (size_t)strtoull(v, NULL, 10);
         else if (TAKE("--model-id")) a->model_id = v;
         else if (TAKE("--host")) a->host = v;
         else if (TAKE("--device")) a->device = v;
+        else if (TAKE("--gpu-split")) a->gpu_split = v;
         else if (TAKE("--router-out")) a->router_out = v;
         else if (TAKE("--experts-out")) a->experts_out = v;
         else if (TAKE("--experts-in")) a->experts_in = v;
@@ -300,6 +314,7 @@ static bool parse_args(int argc, char** argv, args_t* a) {
         else if (strcmp(k, "--no-prefix-cache") == 0) a->no_prefix_cache = true;
         else if (strcmp(k, "--timing") == 0) a->timing = true;
         else if (strcmp(k, "--attest-checkpoint") == 0) a->attest_checkpoint = true;
+        else if (strcmp(k, "--raw-scores") == 0) a->raw_scores = true;
         else {
             fprintf(stderr, "Unknown or incomplete option: %s\n", k);
             return false;
@@ -601,6 +616,36 @@ static void print_floats(FILE* f, const float* v, size_t n) {
     fputc(']', f);
 }
 
+static bool wants_cuda(const args_t* a);
+static bool parse_gpu_selection(const args_t* a, int* out_ids, size_t* out_count, double* out_ratios, bool* out_has_ratios,
+                                char* err, size_t err_len);
+
+static bool attach_encoder_gpu(const args_t* a, vitna_encoder_t* e) {
+    if (!wants_cuda(a)) return true;
+    int dev_ids[VITNA_MAX_GPUS];
+    double split_ratios[VITNA_MAX_GPUS];
+    size_t n_devs = 0;
+    bool has_ratios = false;
+    char err[512];
+    if (!parse_gpu_selection(a, dev_ids, &n_devs, split_ratios, &has_ratios, err, sizeof(err))) {
+        fprintf(stderr, "--device %s: %s\n", a->device, err);
+        return false;
+    }
+    if (n_devs != 1 || has_ratios) {
+        fprintf(stderr, "encoder and reranker models run on a single GPU; pass --device cuda or --device cuda:<id>\n");
+        return false;
+    }
+    if (!vitna_encoder_use_cuda(e, dev_ids[0], err, sizeof(err))) {
+        fprintf(stderr, "--device %s: %s\n", a->device, err);
+        return false;
+    }
+    return true;
+}
+
+static bool encoder_tokenizer_ok(const vitna_tokenizer_t* tok) {
+    return vitna_tokenizer_is_wordpiece(tok) || vitna_tokenizer_is_unigram(tok);
+}
+
 static int cmd_embed(const args_t* a) {
     if (!a->model) { fprintf(stderr, "--model <dir> is required\n"); return 1; }
     if (a->threads == SIZE_MAX) { fprintf(stderr, "--threads takes a number of threads from 1\n"); return 1; }
@@ -610,8 +655,8 @@ static int cmd_embed(const args_t* a) {
     }
     vitna_tokenizer_t* tok = load_tokenizer(a->model);
     if (!tok) return 1;
-    if (!vitna_tokenizer_is_wordpiece(tok)) {
-        fprintf(stderr, "embed needs an embedding model: %s has no WordPiece tokenizer\n", a->model);
+    if (!encoder_tokenizer_ok(tok)) {
+        fprintf(stderr, "embed needs an embedding model: %s has no WordPiece or Unigram tokenizer\n", a->model);
         vitna_tokenizer_free(tok);
         return 1;
     }
@@ -619,6 +664,11 @@ static int cmd_embed(const args_t* a) {
     char err[512];
     if (!vitna_encoder_load(&e, a->model, a->threads, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err);
+        vitna_tokenizer_free(tok);
+        return 1;
+    }
+    if (!attach_encoder_gpu(a, &e)) {
+        vitna_encoder_free(&e);
         vitna_tokenizer_free(tok);
         return 1;
     }
@@ -649,7 +699,7 @@ static int cmd_embed(const args_t* a) {
     }
     const vitna_pooling_t pooling = a->pooling ? (strcmp(a->pooling, "mean") == 0 ? VITNA_POOL_MEAN : VITNA_POOL_CLS) : e.cfg.pooling;
     const double t0 = vitna_time_ms();
-    if (!vitna_encoder_embed(&e, rows, lens, texts.n, pooling, e.cfg.normalize, out, norms)) { fprintf(stderr, "out of memory\n"); goto done; }
+    if (!vitna_encoder_embed(&e, rows, lens, texts.n, pooling, e.cfg.normalize, out, norms)) { fprintf(stderr, "encoder forward failed\n"); goto done; }
     const double ms = vitna_time_ms() - t0;
     for (size_t i = 0; i < texts.n; i++) {
         fputs("{\"ids\":", stdout);
@@ -660,8 +710,13 @@ static int cmd_embed(const args_t* a) {
     }
     fflush(stdout);
     if (a->timing) {
-        fprintf(stderr, "embedded %zu texts, %zu tokens, in %.1f ms: %.0f tokens a second, on %zu threads (%s)\n", texts.n, tokens, ms,
-                ms > 0 ? tokens / (ms / 1000.0) : 0.0, e.threads, vitna_encoder_path());
+        if (vitna_encoder_on_gpu(&e)) {
+            fprintf(stderr, "embedded %zu texts, %zu tokens, in %.1f ms: %.0f tokens a second, on %s\n", texts.n, tokens, ms,
+                    ms > 0 ? tokens / (ms / 1000.0) : 0.0, vitna_encoder_device(&e));
+        } else {
+            fprintf(stderr, "embedded %zu texts, %zu tokens, in %.1f ms: %.0f tokens a second, on %zu threads (%s)\n", texts.n, tokens, ms,
+                    ms > 0 ? tokens / (ms / 1000.0) : 0.0, e.threads, vitna_encoder_path());
+        }
     }
     rc = 0;
 
@@ -678,8 +733,205 @@ done:
     return rc;
 }
 
+typedef struct {
+    size_t index;
+    double score;
+    size_t tokens;
+} cli_rerank_item_t;
+
+static int cmp_cli_rerank(const void* a, const void* b) {
+    const cli_rerank_item_t* x = (const cli_rerank_item_t*)a;
+    const cli_rerank_item_t* y = (const cli_rerank_item_t*)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return x->index < y->index ? -1 : x->index > y->index ? 1 : 0;
+}
+
+static int cmd_rerank(const args_t* a) {
+    if (!a->model || !a->query) { fprintf(stderr, "--model <dir> and --query <text> are required\n"); return 1; }
+    if (a->threads == SIZE_MAX) { fprintf(stderr, "--threads takes a number of threads from 1\n"); return 1; }
+    vitna_tokenizer_t* tok = load_tokenizer(a->model);
+    if (!tok) return 1;
+    if (!encoder_tokenizer_ok(tok)) {
+        fprintf(stderr, "rerank needs an encoder or reranker model: %s has no WordPiece or Unigram tokenizer\n", a->model);
+        vitna_tokenizer_free(tok);
+        return 1;
+    }
+    vitna_encoder_t e;
+    char err[512];
+    if (!vitna_encoder_load(&e, a->model, a->threads, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err);
+        vitna_tokenizer_free(tok);
+        return 1;
+    }
+    if (!attach_encoder_gpu(a, &e)) {
+        vitna_encoder_free(&e);
+        vitna_tokenizer_free(tok);
+        return 1;
+    }
+    binary_stdio();
+    texts_t docs = {0};
+    vitna_token_list_t* ids = NULL;
+    vitna_token_list_t* tids = NULL;
+    size_t n_tok = 0;
+    const int32_t** rows = NULL;
+    const int32_t** type_rows = NULL;
+    size_t* lens = NULL;
+    float* scores = NULL;
+    float* vecs = NULL;
+    cli_rerank_item_t* order = NULL;
+    int rc = 1;
+    if (!read_texts(a, &docs)) goto done;
+    if (docs.n == 0) { fprintf(stderr, "rerank needs at least one document via --text or stdin\n"); goto done; }
+    order = (cli_rerank_item_t*)malloc(docs.n * sizeof(cli_rerank_item_t));
+    if (!order) { fprintf(stderr, "out of memory\n"); goto done; }
+    const size_t qlen = strlen(a->query);
+    size_t tokens = 0;
+    const double t0 = vitna_time_ms();
+    if (e.cfg.is_reranker) {
+        n_tok = docs.n;
+        ids = (vitna_token_list_t*)calloc(n_tok, sizeof(vitna_token_list_t));
+        tids = (vitna_token_list_t*)calloc(n_tok, sizeof(vitna_token_list_t));
+        rows = (const int32_t**)malloc(n_tok * sizeof(int32_t*));
+        type_rows = (const int32_t**)malloc(n_tok * sizeof(int32_t*));
+        lens = (size_t*)malloc(n_tok * sizeof(size_t));
+        scores = (float*)malloc(n_tok * sizeof(float));
+        if (!ids || !tids || !rows || !type_rows || !lens || !scores) { fprintf(stderr, "out of memory\n"); goto done; }
+        for (size_t i = 0; i < docs.n; i++) {
+            if (!vitna_tokenizer_encode_pair(tok, a->query, qlen, docs.text[i], docs.len[i], &ids[i], &tids[i])) {
+                fprintf(stderr, "out of memory\n");
+                goto done;
+            }
+            if (ids[i].count > e.cfg.max_tokens) {
+                fprintf(stderr, "document %zu pair has %zu tokens, and the model reads at most %zu\n", i + 1, ids[i].count, e.cfg.max_tokens);
+                goto done;
+            }
+            rows[i] = ids[i].ids;
+            type_rows[i] = e.cfg.type_vocab > 1 ? tids[i].ids : NULL;
+            lens[i] = ids[i].count;
+            tokens += ids[i].count;
+        }
+        if (!vitna_encoder_rerank(&e, rows, e.cfg.type_vocab > 1 ? type_rows : NULL, lens, docs.n, scores)) {
+            fprintf(stderr, "rerank forward failed\n");
+            goto done;
+        }
+        for (size_t i = 0; i < docs.n; i++) {
+            order[i].index = i;
+            order[i].tokens = ids[i].count;
+            order[i].score = a->raw_scores ? (double)scores[i] : (1.0 / (1.0 + exp(-(double)scores[i])));
+        }
+    } else {
+        n_tok = docs.n + 1;
+        ids = (vitna_token_list_t*)calloc(n_tok, sizeof(vitna_token_list_t));
+        rows = (const int32_t**)malloc(n_tok * sizeof(int32_t*));
+        lens = (size_t*)malloc(n_tok * sizeof(size_t));
+        vecs = (float*)malloc(n_tok * e.cfg.hidden * sizeof(float));
+        if (!ids || !rows || !lens || !vecs) { fprintf(stderr, "out of memory\n"); goto done; }
+        if (!vitna_tokenizer_encode(tok, a->query, qlen, &ids[0])) { fprintf(stderr, "out of memory\n"); goto done; }
+        if (ids[0].count > e.cfg.max_tokens) {
+            fprintf(stderr, "query has %zu tokens, and the model reads at most %zu\n", ids[0].count, e.cfg.max_tokens);
+            goto done;
+        }
+        rows[0] = ids[0].ids;
+        lens[0] = ids[0].count;
+        tokens += ids[0].count;
+        for (size_t i = 0; i < docs.n; i++) {
+            if (!vitna_tokenizer_encode(tok, docs.text[i], docs.len[i], &ids[i + 1])) { fprintf(stderr, "out of memory\n"); goto done; }
+            if (ids[i + 1].count > e.cfg.max_tokens) {
+                fprintf(stderr, "document %zu has %zu tokens, and the model reads at most %zu\n", i + 1, ids[i + 1].count, e.cfg.max_tokens);
+                goto done;
+            }
+            rows[i + 1] = ids[i + 1].ids;
+            lens[i + 1] = ids[i + 1].count;
+            tokens += ids[i + 1].count;
+        }
+        if (!vitna_encoder_embed(&e, rows, lens, n_tok, e.cfg.pooling, true, vecs, NULL)) {
+            fprintf(stderr, "encoder forward failed\n");
+            goto done;
+        }
+        const float* qv = vecs;
+        for (size_t i = 0; i < docs.n; i++) {
+            const float* dv = vecs + (i + 1) * e.cfg.hidden;
+            double dot = 0.0;
+            for (size_t k = 0; k < e.cfg.hidden; k++) dot += (double)qv[k] * (double)dv[k];
+            order[i].index = i;
+            order[i].tokens = ids[i + 1].count;
+            order[i].score = dot;
+        }
+    }
+    const double ms = vitna_time_ms() - t0;
+    qsort(order, docs.n, sizeof(cli_rerank_item_t), cmp_cli_rerank);
+    const size_t k_out = (a->top_n && a->top_n < docs.n) ? a->top_n : docs.n;
+    fputs("{\"results\":[", stdout);
+    for (size_t i = 0; i < k_out; i++) {
+        fprintf(stdout, "%s{\"index\":%zu,\"relevance_score\":%.9g,\"tokens\":%zu}", i ? "," : "", order[i].index, order[i].score, order[i].tokens);
+    }
+    fprintf(stdout, "],\"total_tokens\":%zu}\n", tokens);
+    fflush(stdout);
+    if (a->timing) {
+        if (vitna_encoder_on_gpu(&e)) {
+            fprintf(stderr, "reranked %zu documents, %zu tokens, in %.1f ms: %.0f tokens a second, on %s\n", docs.n, tokens, ms,
+                    ms > 0 ? tokens / (ms / 1000.0) : 0.0, vitna_encoder_device(&e));
+        } else {
+            fprintf(stderr, "reranked %zu documents, %zu tokens, in %.1f ms: %.0f tokens a second, on %zu threads (%s)\n", docs.n, tokens, ms,
+                    ms > 0 ? tokens / (ms / 1000.0) : 0.0, e.threads, vitna_encoder_path());
+        }
+    }
+    rc = 0;
+
+done:
+    for (size_t i = 0; ids && i < n_tok; i++) vitna_token_list_free(&ids[i]);
+    for (size_t i = 0; tids && i < n_tok; i++) vitna_token_list_free(&tids[i]);
+    free(ids);
+    free(tids);
+    free(rows);
+    free(type_rows);
+    free(lens);
+    free(scores);
+    free(vecs);
+    free(order);
+    texts_free(&docs);
+    vitna_encoder_free(&e);
+    vitna_tokenizer_free(tok);
+    return rc;
+}
+
 static bool wants_cuda(const args_t* a) {
-    return a->device && strcmp(a->device, "cuda") == 0;
+    if (!a->device) return false;
+    return strcmp(a->device, "cuda") == 0 || strncmp(a->device, "cuda:", 5) == 0 ||
+           strcmp(a->device, "hip") == 0 || strncmp(a->device, "hip:", 4) == 0;
+}
+
+static bool parse_gpu_selection(const args_t* a, int* out_ids, size_t* out_count, double* out_ratios, bool* out_has_ratios,
+                                char* err, size_t err_len) {
+    *out_count = 0;
+    *out_has_ratios = false;
+    if (!wants_cuda(a)) return true;
+    if (strcmp(a->device, "cuda") == 0 || strcmp(a->device, "hip") == 0) {
+        out_ids[0] = 0;
+        *out_count = 1;
+    } else {
+        if (!vitna_gpu_parse_device_list(a->device, out_ids, VITNA_MAX_GPUS, out_count, err, err_len)) return false;
+    }
+    /* For tests on a single-GPU box: VITNA_TEST_GPU_SHARDS=N splits layers across N
+     * logical pipeline shards on out_ids[0] using the same multi-shard execution path. */
+    const char* test_shards = getenv("VITNA_TEST_GPU_SHARDS");
+    if (test_shards && *test_shards && *out_count == 1) {
+        char* end = NULL;
+        const unsigned long k = strtoul(test_shards, &end, 10);
+        if (*end || k < 2 || k > VITNA_MAX_GPUS) {
+            snprintf(err, err_len, "VITNA_TEST_GPU_SHARDS must be an integer between 2 and %d, not %s", VITNA_MAX_GPUS, test_shards);
+            return false;
+        }
+        const int base_id = out_ids[0];
+        for (unsigned long i = 0; i < k; i++) out_ids[i] = base_id;
+        *out_count = (size_t)k;
+    }
+    if (a->gpu_split) {
+        if (!vitna_gpu_parse_ratios(a->gpu_split, *out_count, out_ratios, err, err_len)) return false;
+        *out_has_ratios = true;
+    }
+    return true;
 }
 
 /* For tests only: VITNA_TEST_FAIL_STEP=<position> makes the step at that
@@ -749,19 +1001,35 @@ static bool load_model(const args_t* a, vitna_llama_t* m) {
         m->gpu_kv_layers = a->gpu_kv_layers;
     }
     if (a->fast) {
-        if (!m->cfg.n_experts) {
+        if (wants_cuda(a) && !m->cfg.n_experts) {
             fprintf(stderr, "--precision fast: this model has no experts, and its prompts run as tiled products already\n");
             vitna_llama_free(m);
             return false;
         }
-        m->gpu_fast = true;
+        m->gpu_fast = wants_cuda(a);
+        m->cpu_fast = !wants_cuda(a);
     }
     /* Asked for the GPU, the model runs there or not at all. A mixture of
      * experts copies its experts there from the cache above, if there is one. */
-    if (wants_cuda(a) && !vitna_llama_use_cuda(m, a->gpu_expert_cache_mib << 20, err, sizeof(err))) {
-        fprintf(stderr, "--device cuda: %s\n", err);
-        vitna_llama_free(m);
-        return false;
+    if (wants_cuda(a)) {
+        int dev_ids[VITNA_MAX_GPUS];
+        double split_ratios[VITNA_MAX_GPUS];
+        size_t n_devs = 0;
+        bool has_ratios = false;
+        if (!parse_gpu_selection(a, dev_ids, &n_devs, split_ratios, &has_ratios, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a->device, err);
+            vitna_llama_free(m);
+            return false;
+        }
+        const char* test_shards = getenv("VITNA_TEST_GPU_SHARDS");
+        if (test_shards && *test_shards && n_devs > 1 && (strcmp(a->device, "cuda") == 0 || strcmp(a->device, "hip") == 0)) {
+            fprintf(stderr, "VITNA_TEST_GPU_SHARDS is set, for a test: splitting across %zu logical shards on GPU %d.\n", n_devs, dev_ids[0]);
+        }
+        if (!vitna_llama_use_cuda_plan(m, a->gpu_expert_cache_mib << 20, dev_ids, n_devs, has_ratios ? split_ratios : NULL, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a->device, err);
+            vitna_llama_free(m);
+            return false;
+        }
     }
     if (wants_cuda(a) && m->cfg.n_experts && a->gpu_kv_layers < 0 && vitna_llama_gpu_kv_layers(m) < m->cfg.n_layers) {
         fprintf(stderr, "The GPU has room for the key-value cache of %zu of the model's %zu layers at --ctx %zu; the others' is in page-locked "
@@ -1302,6 +1570,8 @@ static int cmd_weights_sha256(const args_t* a) {
     const vitna_llama_config_t* c = &m.cfg;
     size_t widest = c->hidden;
     if (c->intermediate > widest) widest = c->intermediate;
+    if (c->dense_intermediate > widest) widest = c->dense_intermediate;
+    if (c->shared_intermediate > widest) widest = c->shared_intermediate;
     if (c->n_heads * c->head_dim > widest) widest = c->n_heads * c->head_dim;
     float* row = (float*)malloc(widest * sizeof(float));
     if (!row) { vitna_llama_free(&m); fprintf(stderr, "out of memory\n"); return 1; }
@@ -1326,7 +1596,7 @@ static int cmd_weights_sha256(const args_t* a) {
             print_digest_floats(&first, NAMED("self_attn.q_norm.weight"), L->q_norm, c->qk_norm_per_head ? c->head_dim : c->n_heads * c->head_dim);
             print_digest_floats(&first, NAMED("self_attn.k_norm.weight"), L->k_norm, c->qk_norm_per_head ? c->head_dim : c->n_kv_heads * c->head_dim);
         }
-        if (c->n_experts) {
+        if (L->is_moe) {
             print_matrix(&first, NAMED("mlp.gate.weight"), &L->router, &x);
             static const char* parts[] = { "gate_proj", "up_proj", "down_proj" };
             for (int p = 0; p < 3; p++) {
@@ -1338,6 +1608,12 @@ static int cmd_weights_sha256(const args_t* a) {
                 }
                 snprintf(name, sizeof(name), "model.layers.%zu.mlp.experts.%s.weight", l, parts[p]);
                 print_digest(&first, name, &h);
+            }
+            if (L->has_shared_expert) {
+                print_matrix(&first, NAMED("mlp.shared_expert.gate_proj.weight"), &L->shared_expert.gate, &x);
+                print_matrix(&first, NAMED("mlp.shared_expert.up_proj.weight"), &L->shared_expert.up, &x);
+                print_matrix(&first, NAMED("mlp.shared_expert.down_proj.weight"), &L->shared_expert.down, &x);
+                if (L->has_shared_gate) print_matrix(&first, NAMED("mlp.shared_expert_gate.weight"), &L->shared_gate, &x);
             }
         } else {
             print_matrix(&first, NAMED("mlp.gate_proj.weight"), &L->gate, &x);
@@ -1502,17 +1778,17 @@ static void dir_basename(const char* dir, char* out, size_t n) {
     out[len] = '\0';
 }
 
-/* serve with an embedding model: /v1/embeddings, on the CPU. */
+/* serve with an embedding or reranker model: /v1/embeddings and /v1/rerank, on CPU or GPU. */
 static int serve_encoder(const args_t* a, vitna_server_config_t* cfg) {
     if (a->threads == SIZE_MAX) { fprintf(stderr, "--threads takes a number of threads from 1\n"); return 1; }
-    if (wants_cuda(a) || a->speculate || a->parallel || a->ctx || a->expert_cache_mib) {
-        fprintf(stderr, "an embedding model runs on the CPU, with none of --device, --speculate, --parallel, --ctx or --expert-cache\n");
+    if (a->speculate || a->parallel || a->ctx || a->expert_cache_mib) {
+        fprintf(stderr, "an encoder or reranker model takes none of --speculate, --parallel, --ctx or --expert-cache\n");
         return 1;
     }
     vitna_tokenizer_t* tok = load_tokenizer(a->model);
     if (!tok) return 1;
-    if (!vitna_tokenizer_is_wordpiece(tok)) {
-        fprintf(stderr, "%s: an embedding model needs a WordPiece tokenizer\n", a->model);
+    if (!encoder_tokenizer_ok(tok)) {
+        fprintf(stderr, "%s: an encoder or reranker model needs a WordPiece or Unigram tokenizer\n", a->model);
         vitna_tokenizer_free(tok);
         return 1;
     }
@@ -1523,16 +1799,31 @@ static int serve_encoder(const args_t* a, vitna_server_config_t* cfg) {
         vitna_tokenizer_free(tok);
         return 1;
     }
+    if (!attach_encoder_gpu(a, &e)) {
+        vitna_encoder_free(&e);
+        vitna_tokenizer_free(tok);
+        return 1;
+    }
     /* One pass before serving reads every weight once, so the first request
      * is not the one that waits for the checkpoint to come in from the drive. */
-    vitna_token_list_t warm = {0};
-    float* warm_out = (float*)malloc(e.cfg.hidden * sizeof(float));
-    if (warm_out && vitna_tokenizer_encode(tok, "", 0, &warm) && warm.count > 0 && warm.count <= e.cfg.max_tokens) {
-        const int32_t* row = warm.ids;
-        vitna_encoder_embed(&e, &row, &warm.count, 1, e.cfg.pooling, e.cfg.normalize, warm_out, NULL);
+    vitna_token_list_t warm = {0}, warm_tids = {0};
+    if (e.cfg.is_reranker) {
+        float warm_score = 0.0f;
+        if (vitna_tokenizer_encode_pair(tok, "", 0, "", 0, &warm, &warm_tids) && warm.count > 0 && warm.count <= e.cfg.max_tokens) {
+            const int32_t* row = warm.ids;
+            const int32_t* trow = warm_tids.ids;
+            vitna_encoder_rerank(&e, &row, e.cfg.type_vocab > 1 ? &trow : NULL, &warm.count, 1, &warm_score);
+        }
+    } else {
+        float* warm_out = (float*)malloc(e.cfg.hidden * sizeof(float));
+        if (warm_out && vitna_tokenizer_encode(tok, "", 0, &warm) && warm.count > 0 && warm.count <= e.cfg.max_tokens) {
+            const int32_t* row = warm.ids;
+            vitna_encoder_embed(&e, &row, &warm.count, 1, e.cfg.pooling, e.cfg.normalize, warm_out, NULL);
+        }
+        free(warm_out);
     }
     vitna_token_list_free(&warm);
-    free(warm_out);
+    vitna_token_list_free(&warm_tids);
     char id[128];
     if (a->model_id) snprintf(id, sizeof(id), "%s", a->model_id);
     else dir_basename(a->model, id, sizeof(id));
@@ -1554,9 +1845,23 @@ static int serve_encoder(const args_t* a, vitna_server_config_t* cfg) {
             }
             printf("Attested checkpoint sha256: %s\n", sha);
         }
-        printf("Loaded %s: an embedding model, %zu layers, %zu dimensions, %s pooling%s, up to %zu tokens a text, on %zu CPU threads (%s).\n",
-               vitna_api_model_id(api), e.cfg.n_layers, e.cfg.hidden, e.cfg.pooling == VITNA_POOL_CLS ? "[CLS]" : "mean",
-               e.cfg.normalize ? ", normalized" : "", e.cfg.max_tokens, e.threads, vitna_encoder_path());
+        if (e.cfg.is_reranker) {
+            if (vitna_encoder_on_gpu(&e)) {
+                printf("Loaded %s: a cross-encoder reranker, %zu layers, %zu dimensions, up to %zu tokens a pair, on %s.\n",
+                       vitna_api_model_id(api), e.cfg.n_layers, e.cfg.hidden, e.cfg.max_tokens, vitna_encoder_device(&e));
+            } else {
+                printf("Loaded %s: a cross-encoder reranker, %zu layers, %zu dimensions, up to %zu tokens a pair, on %zu CPU threads (%s).\n",
+                       vitna_api_model_id(api), e.cfg.n_layers, e.cfg.hidden, e.cfg.max_tokens, e.threads, vitna_encoder_path());
+            }
+        } else if (vitna_encoder_on_gpu(&e)) {
+            printf("Loaded %s: an embedding model, %zu layers, %zu dimensions, %s pooling%s, up to %zu tokens a text, on %s.\n",
+                   vitna_api_model_id(api), e.cfg.n_layers, e.cfg.hidden, e.cfg.pooling == VITNA_POOL_CLS ? "[CLS]" : "mean",
+                   e.cfg.normalize ? ", normalized" : "", e.cfg.max_tokens, vitna_encoder_device(&e));
+        } else {
+            printf("Loaded %s: an embedding model, %zu layers, %zu dimensions, %s pooling%s, up to %zu tokens a text, on %zu CPU threads (%s).\n",
+                   vitna_api_model_id(api), e.cfg.n_layers, e.cfg.hidden, e.cfg.pooling == VITNA_POOL_CLS ? "[CLS]" : "mean",
+                   e.cfg.normalize ? ", normalized" : "", e.cfg.max_tokens, e.threads, vitna_encoder_path());
+        }
         fflush(stdout);
         cfg->engine_ctx = api;
         rc = vitna_server_run(cfg);
@@ -1798,14 +2103,22 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--gpu-kv-layers needs --device cuda\n");
         return 1;
     }
-    if (a.fast && !wants_cuda(&a)) {
-        fprintf(stderr, "--precision fast needs --device cuda\n");
+    if (a.gpu_split && !wants_cuda(&a)) {
+        fprintf(stderr, "--gpu-split needs --device cuda\n");
         return 1;
     }
     if (a.device && strcmp(a.device, "cpu") != 0) {
         char err[512];
         if (!wants_cuda(&a)) {
             fprintf(stderr, "--device must be cpu or cuda, not %s\n", a.device);
+            return 1;
+        }
+        int dev_ids[VITNA_MAX_GPUS];
+        double split_ratios[VITNA_MAX_GPUS];
+        size_t n_devs = 0;
+        bool has_ratios = false;
+        if (!parse_gpu_selection(&a, dev_ids, &n_devs, split_ratios, &has_ratios, err, sizeof(err))) {
+            fprintf(stderr, "--device %s: %s\n", a.device, err);
             return 1;
         }
         if (!vitna_llama_cuda_probe(err, sizeof(err))) {
@@ -1821,6 +2134,7 @@ int main(int argc, char** argv) {
     if (strcmp(cmd, "chat-prompt") == 0) return cmd_chat_prompt();
     if (strcmp(cmd, "normalize") == 0) return cmd_normalize(&a);
     if (strcmp(cmd, "embed") == 0) return cmd_embed(&a);
+    if (strcmp(cmd, "rerank") == 0) return cmd_rerank(&a);
     if (strcmp(cmd, "info") == 0) return cmd_info(a.model);
     if (strcmp(cmd, "bench") == 0) return cmd_bench(a.iterations);
     if (strcmp(cmd, "read-experts") == 0) return cmd_read_experts(&a);

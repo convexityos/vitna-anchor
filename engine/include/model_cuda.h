@@ -56,6 +56,23 @@ int vitna_cuda_devices(vitna_cuda_device_t* out, int max);
 struct vitna_cuda_model* vitna_cuda_create(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab, size_t expert_cache_bytes,
                                            char* err, size_t err_len);
 
+/**
+ * Gate A13: upload m across one or more CUDA/HIP devices using pipeline-parallel
+ * contiguous layer splitting (gpu_plan.h). When device_ids is NULL or n_devices == 0,
+ * defaults to device 0 (identical to vitna_cuda_create). When split_ratios is NULL,
+ * layers are split proportionally to each device's free VRAM after fixed embed/head
+ * and reserve headroom. Returns NULL with the reason in err on failure.
+ */
+struct vitna_cuda_model* vitna_cuda_create_plan(const vitna_llama_t* m, const float* cos_tab, const float* sin_tab,
+                                                size_t expert_cache_bytes, const int* device_ids, size_t n_devices,
+                                                const double* split_ratios, char* err, size_t err_len);
+
+/** Number of pipeline-parallel GPU shards in g (1 for single-GPU). */
+int vitna_cuda_shard_count(const struct vitna_cuda_model* g);
+
+/** Concise human-readable summary of g's layer-split plan (empty for single-GPU). */
+const char* vitna_cuda_plan_summary(const struct vitna_cuda_model* g, char* buf, size_t len);
+
 /*
  * A mixture of experts runs a token a layer at a time, its prompts too:
  * vitna_cuda_moe_route for layer 0, which also embeds the token, then
@@ -172,6 +189,17 @@ bool vitna_cuda_moe_rows_experts(struct vitna_cuda_model* g, size_t layer, size_
 /** The head of the pass's rows: row i's vocab logits copied to logits[i] where that is not NULL. */
 bool vitna_cuda_moe_rows_head(struct vitna_cuda_model* g, size_t n, float* const* logits, char* err, size_t err_len);
 
+/** True when a pass of n rows can run fully on-device without per-layer host routing sync. */
+bool vitna_cuda_moe_rows_static_capable(const struct vitna_cuda_model* g, size_t n);
+
+/**
+ * Run n rows of a static-resident mixture of experts through all layers and
+ * optional head entirely on the GPU in --precision fast mode, with on-device
+ * deterministic routing, bucketing, and single-launch tiled Tensor Core experts.
+ */
+bool vitna_cuda_moe_rows_static(struct vitna_cuda_model* g, const vitna_cuda_row_t* rows, size_t n, float* const* logits,
+                                char* err, size_t err_len);
+
 /**
  * Run one token at position pos of sequence seq, writing its keys and values
  * into that sequence's cache at pos. Copies vocab logits back to logits
@@ -230,6 +258,12 @@ const char* vitna_cuda_device_name(const struct vitna_cuda_model* g);
 
 /** Wait until everything queued on the model's stream has run. */
 void vitna_cuda_wait(struct vitna_cuda_model* g);
+
+/**
+ * Copy positions [0, n_tokens) of sequence src_seq's key-value cache into
+ * dst_seq across every shard (device-resident and host-staged KV layers).
+ */
+bool vitna_cuda_copy_prefix(struct vitna_cuda_model* g, size_t dst_seq, size_t src_seq, size_t n_tokens, char* err, size_t err_len);
 
 /**
  * After one of the calls above has failed: whether the device can run

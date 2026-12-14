@@ -174,6 +174,10 @@ static const struct { const char* part; const char* hf; bool experts; } LAYER_PA
     { "ffn_gate_exps", "gate_proj", true },
     { "ffn_up_exps", "up_proj", true },
     { "ffn_down_exps", "down_proj", true },
+    { "ffn_gate_shexp", "mlp.shared_expert.gate_proj", false },
+    { "ffn_up_shexp", "mlp.shared_expert.up_proj", false },
+    { "ffn_down_shexp", "mlp.shared_expert.down_proj", false },
+    { "ffn_gate_inp_shexp", "mlp.shared_expert_gate", false },
 };
 
 static const struct { const char* gguf; const char* hf; } MODEL_PARTS[] = {
@@ -198,6 +202,13 @@ static bool hf_name(const char* name, char* out, size_t out_len, bool* experts, 
     const unsigned long l = strtoul(name + 4, &end, 10);
     if (*end != '.' || l > 100000) return false;
     const char* part = end + 1;
+    if (strcmp(part, "ffn_exp_probs_b.bias") == 0) {
+        *layer = (size_t)l;
+        *experts = false;
+        *hf_part = "mlp.gate.e_score_correction_bias";
+        snprintf(out, out_len, "model.layers.%lu.mlp.gate.e_score_correction_bias", l);
+        return true;
+    }
     const char* dot = strrchr(part, '.');
     if (!dot || strcmp(dot, ".weight") != 0) return false;
     const size_t part_len = (size_t)(dot - part);
@@ -343,6 +354,11 @@ bool vitna_gguf_open(const char* path, vitna_safetensors_t* st, vitna_gguf_info_
         info->context_length = meta_u64(nums, n_nums, a, "context_length");
         info->expert_count = meta_u64(nums, n_nums, a, "expert_count");
         info->expert_used_count = meta_u64(nums, n_nums, a, "expert_used_count");
+        info->expert_shared_count = meta_u64(nums, n_nums, a, "expert_shared_count");
+        info->expert_shared_feed_forward_length = meta_u64(nums, n_nums, a, "expert_shared_feed_forward_length");
+        info->leading_dense_block_count = meta_u64(nums, n_nums, a, "leading_dense_block_count");
+        info->expert_gating_func = meta_u64(nums, n_nums, a, "expert_gating_func");
+        info->expert_weights_scale = meta_f64(nums, n_nums, a, "expert_weights_scale");
         info->rms_eps = meta_f64(nums, n_nums, a, "attention.layer_norm_rms_epsilon");
         info->rope_freq_base = meta_f64(nums, n_nums, a, "rope.freq_base");
     }
