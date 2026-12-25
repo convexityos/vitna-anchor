@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: reference-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: Re-record the reference (${{ matrix.os }})
@@ -42,6 +46,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: reference/requirements.txt
       - name: Cache the pinned model files
         uses: actions/cache@v6
         with:
@@ -71,6 +77,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: reference/requirements.txt
       - name: Cache the pinned embedding model's files
         uses: actions/cache@v6
         with:

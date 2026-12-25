@@ -3,27 +3,38 @@ name: CI
 on:
   push:
     branches: [ main ]
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'README.md'
   # Every pull request, whatever its base, so a pull request stacked on another
-  # one is checked too.
+  # one is checked too. Docs and other markdown files skip CI, except README.md
+  # which tests/bench-history.test.mjs validates against bench/history.json.
   pull_request:
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!**/*.md'
+      - 'README.md'
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-node:
-    name: Node ${{ matrix.node-version }} tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Pure-JS tests run on Linux only; build-engine exercises macOS and Windows.
+    name: Node ${{ matrix.node-version }} tests (ubuntu-latest)
+    runs-on: ubuntu-latest
     strategy:
       # One failing job must not cancel the others and hide what they would
       # have found.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         # 18 and 20 are past end of life. 22 is the oldest line the test glob
         # works on: npm runs scripts through cmd.exe on Windows, which leaves
         # the pattern to the test runner, and the runner expands patterns
@@ -41,13 +52,14 @@ jobs:
 
   build-engine:
     # Linux and Windows run x86-64 (the AVX2 path where the runner has it),
-    # macOS runs arm64 (the NEON path).
+    # macOS runs arm64 (the NEON path). Pull requests run Linux only; pushes
+    # to main run all three platforms.
     name: Engine and gates (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -209,8 +221,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24.x
-      - name: Install make, a host compiler and CMake
-        run: apt-get update && apt-get install -y --no-install-recommends make gcc g++ cmake
+      - name: Install make and a host compiler (plus CMake on push)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          apt-get update
+          if [ "$EVENT_NAME" = "push" ]; then
+            apt-get install -y --no-install-recommends make gcc g++ cmake
+          else
+            apt-get install -y --no-install-recommends make gcc g++
+          fi
       - name: An engine built without CUDA refuses --device cuda
         run: |
           make -C engine all
@@ -225,7 +245,10 @@ jobs:
         env:
           VITNA_EXPECT_NO_GPU: "1"
         run: node --test --test-reporter=spec tests/device.test.mjs
+      # Pull requests validate CUDA compilation with the single-arch sm_86 Make
+      # build above; pushes to main and release.yml cover every major architecture.
       - name: Build with the CUDA path, with CMake, for every major GPU architecture
+        if: github.event_name == 'push'
         run: |
           cmake -B engine/build -S engine -DVITNA_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=all-major -DCMAKE_BUILD_TYPE=Release
           cmake --build engine/build --parallel
